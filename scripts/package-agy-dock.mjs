@@ -172,6 +172,7 @@ export function buildAgyDockPackage(options = {}) {
 
   collectFilesRecursively(path.join(repoRoot, 'dist'), 'dist', entries);
   collectFilesRecursively(path.join(repoRoot, 'themes'), 'themes', entries);
+  collectFilesRecursively(path.join(repoRoot, 'widgets'), 'widgets', entries);
   collectFilesRecursively(path.join(repoRoot, 'src'), 'src', entries, (rel) => !excludedSrcFiles.has(rel));
   collectFilesRecursively(
     path.join(repoRoot, 'assets'),

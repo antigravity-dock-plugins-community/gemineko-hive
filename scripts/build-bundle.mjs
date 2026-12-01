@@ -31,8 +31,55 @@ function stripModuleSyntax(src) {
     .replace(/^\s*export\s+(?=(?:async\s+)?function|const|let|var|class)/gm, '');
 }
 
+function sleepSync(ms) {
+  const waitMs = Math.max(1, Math.floor(ms));
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+  } catch {
+    const end = Date.now() + waitMs;
+    while (Date.now() < end) {}
+  }
+}
+
+/**
+ * 同目录临时文件原子写入 + Windows 瞬时文件锁（EBUSY/EPERM/UNKNOWN）短退避重试，异常自动清理 `.tmp`。
+ * @param {string} targetPath
+ * @param {string} content
+ */
+function writeFileAtomicWithRetry(targetPath, content) {
+  const tmpPath = `${targetPath}.tmp.${process.pid}`;
+  const retryableCodes = new Set(['EBUSY', 'EPERM', 'UNKNOWN']);
+  const retryDelaysMs = [80, 160, 320];
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    let lastErr = null;
+    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+      try {
+        fs.renameSync(tmpPath, targetPath);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (!retryableCodes.has(err?.code) || attempt === retryDelaysMs.length) {
+          throw err;
+        }
+        sleepSync(retryDelaysMs[attempt]);
+      }
+    }
+    if (lastErr) throw lastErr;
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+  }
+}
+
+function readUtf8Lf(absPath) {
+  return fs.readFileSync(absPath, 'utf8').replace(/\r\n/g, '\n');
+}
+
 export function buildGeminekoBundle() {
-  let pkgVersion = '0.9.5';
+  let pkgVersion = '1.0.4';
   try {
     const pkgRaw = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
     if (pkgRaw?.version) pkgVersion = String(pkgRaw.version).trim();
@@ -42,21 +89,21 @@ export function buildGeminekoBundle() {
     logo: fileToDataUri(path.join(REPO_ROOT, 'assets', 'logo.png')),
   };
 
-  const themeCss = fs.readFileSync(path.join(REPO_ROOT, 'src', 'theme', 'gemineko-theme.css'), 'utf8');
+  const themeCss = readUtf8Lf(path.join(REPO_ROOT, 'src', 'theme', 'gemineko-theme.css'));
   const nicknamesSrc = stripModuleSyntax(
-    fs.readFileSync(path.join(REPO_ROOT, 'src', 'theme', 'nicknames.js'), 'utf8'),
+    readUtf8Lf(path.join(REPO_ROOT, 'src', 'theme', 'nicknames.js')),
   );
   const pixelSrc = stripModuleSyntax(
-    fs.readFileSync(path.join(REPO_ROOT, 'src', 'theme', 'pixel-sprites.js'), 'utf8'),
+    readUtf8Lf(path.join(REPO_ROOT, 'src', 'theme', 'pixel-sprites.js')),
   );
   const demoSrc = stripModuleSyntax(
-    fs.readFileSync(path.join(REPO_ROOT, 'src', 'theme', 'demo-data.js'), 'utf8'),
+    readUtf8Lf(path.join(REPO_ROOT, 'src', 'theme', 'demo-data.js')),
   );
   const workshopSrc = stripModuleSyntax(
-    fs.readFileSync(path.join(REPO_ROOT, 'src', 'theme', 'theme-workshop.js'), 'utf8'),
+    readUtf8Lf(path.join(REPO_ROOT, 'src', 'theme', 'theme-workshop.js')),
   );
   const runtimeSrc = stripModuleSyntax(
-    fs.readFileSync(path.join(REPO_ROOT, 'src', 'theme', 'gemineko-runtime.js'), 'utf8'),
+    readUtf8Lf(path.join(REPO_ROOT, 'src', 'theme', 'gemineko-runtime.js')),
   );
 
   const bundle = [
@@ -97,7 +144,7 @@ export function buildGeminekoBundle() {
   const distDir = path.join(REPO_ROOT, 'dist');
   fs.mkdirSync(distDir, { recursive: true });
   const outPath = path.join(distDir, 'gemineko-hive.js');
-  fs.writeFileSync(outPath, bundle, 'utf8');
+  writeFileAtomicWithRetry(outPath, bundle);
   return { outPath, bytes: Buffer.byteLength(bundle, 'utf8') };
 }
 

@@ -1,5 +1,100 @@
 # Changelog
 
+## [1.0.4] - 2026-12-01
+
+### Performance
+- **长对话流式输出 `O(1)` 增量优化（[host-injector.mjs](src/cdp/host-injector.mjs)、[theme-dom-sync.mjs](src/cdp/theme/theme-dom-sync.mjs)、[theme-lifecycle-entry.mjs](src/cdp/theme/theme-lifecycle-entry.mjs)、[host-model-reasoning-runtime.mjs](src/cdp/host-model-reasoning-runtime.mjs)、[host-i18n-runtime.mjs](src/cdp/host-i18n-runtime.mjs)、[host-meme-runtime.mjs](src/cdp/host-meme-runtime.mjs)）**：
+  - **正文流式分流与末尾窗口扫描**：`domObserver` 自动识别纯对话正文区流式更新，生成期间防抖动态放宽至 `360ms` 并走 `convOnly` 增量路径——仅扫描末尾 3 条回复的微控件与末尾 6 个代码块，跳过侧栏全扫、隐私区全扫、历史用户气泡 `/swarm` 扫描与无关模块刷新；每轮生成结束时自动补跑一次完整收尾同步；
+  - **状态检测倒序早退**：`syncActiveStatusSprite()` 对 `liveSignals` 与历史折叠按钮改为倒序末尾窗口扫描，越过最新一轮顶部即终止，避免长对话反复遍历历史折叠条并触发几何回流；
+  - **三路观察器剪枝**：模型推理观察器直接忽略正文流式文本变动（无菜单弹窗时零唤醒）；汉化观察器增加单批次父节点 `Map` 跳过缓存减少重复 `closest()` 祖先遍历；表情引擎增加 `MARKER_QUICK_RE` 前置快筛与目标去重，不含表情前缀的常规正文直接跳过 `TreeWalker`。
+
+## [1.0.3] - 2026-12-01
+
+### Fixed
+- **修复浅色晶面模式下 Markdown 宽表格左右被裁切的问题（[card-liquid.mjs](src/cdp/light-crystal-labs/card-liquid.mjs)、[card-prism.mjs](src/cdp/light-crystal-labs/card-prism.mjs)、[card-depth.mjs](src/cdp/light-crystal-labs/card-depth.mjs)、[theme-css-base.mjs](src/cdp/theme/theme-css-base.mjs)）**：
+  - 移除 3 张浅色晶面卡对 `[data-testid="planner-response-text"]` 与 `[data-testid="agent-response"]` 套用的 `content-visibility: auto`，消除隐式 `contain: paint` 对宽表格向正文列两侧外溢区域的硬裁剪；
+  - 移除正文 `table` 样式上的 `overflow: hidden !important`。
+- **修复浅色模式下深色选中会话行悬停时右侧操作区发白的问题（[theme-css-controls.mjs](src/cdp/theme/theme-css-controls.mjs)）**：
+  - 在浅色选中会话行上局部重绑定表面 CSS 变量（`--onyx-selected`、`--sidebar`、`--sidebar-secondary`、`--card`、`--accent`、`--background` 等）至深色胶囊右端同色系 `--gk-sel-row-end`，并显式覆写右侧悬停渐隐遮罩、浅色实底子容器及按钮底色。
+
+## [1.0.2] - 2026-12-01
+
+### Added
+- **Windows 原生可视化安装向导（[installer/win/](installer/win/)、[scripts/build-win-installer.mjs](scripts/build-win-installer.mjs)）**：
+  - 采用纯原生 C++17 Win32 + WinHTTP + Windows CNG SHA-256 构建约 `1.3 MB` 零外部运行依赖的 `x64` 安装器，提供 4 步图形化向导（强制勾选「已确认本软件为免费开源」→ 本机环境与运行进程检测 → 自动代理多源下载与原子安装 → 完成与官方直达入口），并内置一键无损卸载与官方外观还原；
+  - 构建期对作者名、GitHub 仓库地址、官方免费 QQ 群号、防倒卖声明与官方下载源执行每次构建随机密钥流加密与复合 SHA-256 掩码签名，编译后强制执行二进制零明文自检，运行时被篡改即拒绝执行。
+
+### Refactored
+- **无损拆解 `8811` 行 `host-theme-runtime.mjs` 为 11 个独立子模块（[src/cdp/host-theme-runtime.mjs](src/cdp/host-theme-runtime.mjs)、[src/cdp/theme/](src/cdp/theme/)）**：
+  - 将原先 8811 行的巨型单文件按职责拆分为 `src/cdp/theme/` 下的 11 个模块（SVG 资产、配置状态、3 份分层 CSS、控件槽位、两阶段 DOM 同步、视觉舞台、光学动效气泡、Sidecar 桥接与生命周期入口），顶层装配门面瘦身至 `101` 行（`-98.8%`）；
+  - 经严格 SHA-256 校验，重构前后 `buildHostThemeRuntimeSnippet()` 输出的 `556,594` 字节完全逐字节一致，并新增门面与子模块行数结构门禁测试。
+
+### Changed
+- **规则与文档同步（[AGENTS.md](AGENTS.md)、[README.md](README.md)）**：在仓库级 `AGENTS.md` 新增「对外文案去浮夸与实测口径纪律」，并在 `README.md` 补充 Windows 一键安装器使用说明。
+
+## [1.0.1] - 2026-12-01
+
+### Fixed
+- **统一全仓版本号与元数据（[plugin.json](plugin.json)、[package.json](package.json)、[agy-market.json](agy-market.json)）**：修复 `plugin.json` 停留在 `0.9.5` 导致插件管理器版本识别滞后的问题，更新描述口径至 v1.0 控件商店与一键自动更新，并在测试中新增四方版本号强一致断言。
+- **修复自更新归档体积与超时限制（[self-updater.mjs](src/sidecar/self-updater.mjs)）**：将 Release 归档上限由 `64 MB` 提升至 `200 MB`、下载超时由 `35s` 提升至 `120s`，避免包含完整美术素材的官方 Release 归档包在自更新时被误拦截；移除未参与运行的冗余目录 `assets/sprites/heroic/gif/`（-6.4 MB）。
+
+### Changed
+- **开源工程规范化与文档精简（[.github/workflows/ci.yml](.github/workflows/ci.yml)、[README.md](README.md)、[AGENTS.md](AGENTS.md)）**：
+  - 新增 GitHub Actions CI 工作流，每次 push / PR 自动执行 `npm run build`、`npm test` 与 `dist/gemineko-hive.js` 一致性校验；
+  - 清理 `AGENTS.md` 硬编码本地盘符路径与 `host-theme-runtime.mjs` / `host-meme-runtime.mjs` 过时注释；
+  - 精简 [README.md](README.md) 措辞（移除「0ms」等夸大表达），收拢赞助与定制信息至文末折叠区，并补充「异常排查与一键无损还原」指南。
+
+## [1.0.0] - 2026-12-01
+
+### Added
+- **🧩 控件商店（Widget Store）13 大交互槽位开放生态（[widget-store.mjs](src/theme/widget-store.mjs)、[widgets/registry.json](widgets/registry.json)、[theme-workshop.js](src/theme/theme-workshop.js)）**：
+  - 将「全局主题包（配色与视觉氛围）」与「单控件（单个交互槽位的独立形态与样式）」彻底解耦，正式开放 **13 大交互槽位**（`model-selector`、`reasoning-control`、`turn-navigator`、`thinking-card`、`home-emblem`、`chrome-controls`、`composer-dock`、`inline-cat`、`home-stage`、`corner-watermark`、`ask-stage`、`startup-stage`、`voice-pack`）与 **34 款官方内置控件**，支持跨主题自由混搭、深浅色双态自适配、`GWIDGET1:...` 分享口令及 GitHub Raw / 本地 `.gemineko-widget.json` 导入导出；
+  - 控件商店面板新增实时搜索防抖过滤与 `[已挂载] / [已安装] / [官方内置]` 三态徽章反馈，Sidecar 新增 `/api/widgets/*` 与 `/api/widget-store/*` 兼容路由别名。
+- **4 套高保真模型选择器 × 反胶囊化星穹推理档位仪（[host-model-reasoning-runtime.mjs](src/cdp/host-model-reasoning-runtime.mjs)）**：
+  - `model-selector` 槽位首发 **猫娘点将编队台（`character-roster`）**、**星穹元素晶格舱（`element-matrix`）**、**宇宙星系跃迁图（`galaxy-map`）** 与 **棱镜光卡扇（`prism-fan`）** 4 套高保真交互形态，支持透明立绘联动、滚轮切卡及与左下角推理星穹实时共鸣变色；
+  - `reasoning-control` 槽位配备 **北斗星穹（`constellation`）**、**星穹星盘弧（`astrolabe-arc`）**、**引力共振环（`gravity-core`）** 与 **算力晶簇阵（`crystal-array`）**，支持悬停滚轮切档与一步静默驱动原生档位切换。
+- **星穹飒影动态立绘（`official-wm-heroic-live`）、5 角色摸头反应音效与语音包槽位**：
+  - `corner-watermark` 槽位新增 **星穹飒影动态立绘（`heroic-live`）** 与 [assets/sprites/heroic/](assets/sprites/heroic/) 俊飒全身立绘矩阵，与左下角 Q 版伴侣台错开呈现；
+  - 新增 **5 角色点击摸头专属反应音效**（[assets/audio/headpat/](assets/audio/headpat/) 共 15 条音频，经 `/gemineko-audio/headpat/<role>-<1|2|3>.mp3` 下发），支持不连重轮播、脊背龙形态/全窝游行冲突让位与静音/字幕门禁；
+  - 新增 `voice-pack` 语音总控槽位，内置 **5 角色全境语音包（`full-cast`）**、**仅互动轻声（`interactive-only`）** 与 **仅双语字幕静音包（`subtitle-only`）**。
+- **剧场版双子开屏（`startup-stage`）、0ms 启动强化补丁与自定义开机视频（[startup-asar-patcher.mjs](src/startup-asar-patcher.mjs)、[host-startup-runtime.mjs](src/cdp/host-startup-runtime.mjs)）**：
+  - `startup-stage` 支持 **星穹双子星座觉醒（`starlight-sketch`）**、**极速星辉微闪片头（`quick-flash`）** 与自定义有声 MP4/WebM 开机视频；CLI 补充 `startup-asar <status|apply|restore>` 帮助说明。
+- **跨档位配额与上下文记忆监控（[quota-context-monitor.mjs](src/theme/quota-context-monitor.mjs)）**：
+  - 统一归一化 Free / Plus / Pro / Ultra 5x / Ultra 20x / Business 配额池与模型有效上下文压缩基线，精准驱动 85% 上下文预警与配额重置提醒。
+- **🤖 Theme Studio MCP v1.0 升级（[theme-studio-server.mjs](src/mcp/theme-studio-server.mjs)）**：
+  - 工具集扩展至 **11 个 MCP 工具**：新增 `theme_studio_list_widgets`、`theme_studio_set_widget_slot`、`theme_studio_validate_widget_pack`、`theme_studio_export_widget_share` 4 个控件商店专有工具；
+  - 升级 `theme_studio_get_spec`、`theme_studio_inspect_current` 与 `theme_studio_patch_theme`，支持 14 CSS 控件与 13 交互槽位 `widgetSlots` 同步热配置及动态版本号读取。
+- **🚀 插件内一键自动更新引擎与后台静默升级开关（[self-updater.mjs](src/sidecar/self-updater.mjs)、[server.mjs](src/sidecar/server.mjs)、[gemineko-runtime.js](src/theme/gemineko-runtime.js)、[theme-workshop.js](src/theme/theme-workshop.js)）**：
+  - 新增 `GET /api/system/update-status` 与鉴权 `POST /api/system/self-update`，支持 GitHub Release 官方归档 + 国内加速镜像回退、跨平台原生解压、符号链接逃逸拦截与核心文件完整性校验；
+  - 原子同步插件目录并支持失败全量回滚，100% 保留用户配置、壁纸、皮肤、成就与 `local.config.json`，并保护性拦截 `.git` 开发仓库误覆盖；
+  - 升级后自动重刷原生 Swarm 补丁并通过 SSE（`self-update-progress`）实时反馈进度、自动热重启 Sidecar 触发主窗口 0 秒刷新；顶栏新版横幅升级为 **`⚡ 一键更新`**，精细工坊新增 **「🚀 9. 自动更新与版本推送」**（支持立即检查与开启「发现新版自动静默更新」）。
+
+### Changed
+- **全仓统一为「控件商店（Widget Store）」正式版口径与 2K 动静实机画廊**：统一 [theme-workshop.js](src/theme/theme-workshop.js)、[widget-store.mjs](src/theme/widget-store.mjs)、[host-theme-runtime.mjs](src/cdp/host-theme-runtime.mjs)、[package.json](package.json)、[sidecar.json](sidecars/hive_board/sidecar.json)、[agy-market.json](agy-market.json)、[brand.mjs](src/meta/brand.mjs) 与全套项目文档/技能至 `v1.0.0`，并将 [README.md](README.md) 展示画廊全面升级为 11 张 2K 脱敏实机 Animated WebP 动图与细节静图；同时完整保留 `widgetSlots` 配置键、`/api/widgets/*` 与 `GWIDGET1:` 口令向后兼容。
+- **全链路防呆与自愈加固**：
+  - **ASAR 两阶段原子替换与回滚（[host-asar-patcher.mjs](src/host-asar-patcher.mjs)、[startup-asar-patcher.mjs](src/startup-asar-patcher.mjs)、[native-patcher.mjs](src/native-patcher.mjs)）**：升级为 `.gkh.prev` 两阶段原子替换与失败自动回滚、清理残余 `.tmp`、`taskkill` 后指数退避句柄释放探测及多文件写入回滚；
+  - **配置损坏自动备份自愈（[host-theme-config.mjs](src/theme/host-theme-config.mjs)）**：`theme-config.json` 解析异常时自动备份为 `.corrupt-<timestamp>` 后安全回退默认值，并对透传的 `activeThemePack` 强制执行 `sanitizeThemePack` 消毒；
+  - **工坊交互防误触与防重入（[theme-workshop.js](src/theme/theme-workshop.js)、[gemineko-runtime.js](src/theme/gemineko-runtime.js)）**：恢复默认/卸载主题/卸载控件增加二次确认防误触，异步写操作增加并发防重入锁与非法输入中文提示；
+  - **端口冲突平滑降级与指纹全覆盖（[server.mjs](src/sidecar/server.mjs)、[install-local.ps1](scripts/install-local.ps1)）**：Sidecar 监听端口冲突（`EADDRINUSE`）自动回退随机可用端口并刷新名片，扩充后端核心模块陈旧检测指纹列表；
+  - **宿主注入与原生菜单串行保护（[host-model-reasoning-runtime.mjs](src/cdp/host-model-reasoning-runtime.mjs)、[host-asar-patcher.mjs](src/host-asar-patcher.mjs)）**：主进程注入增加 `WeakSet` 并发锁与流错误兜底，原生菜单自动化操作收敛至串行互斥队列并配备超时熔断复位。
+
+### Performance
+- **零视觉降质全链路性能优化**：
+  - **根除 `<main>.innerText` 同步布局回流风暴（[host-voice-runtime.mjs](src/cdp/host-voice-runtime.mjs)、[host-injector.mjs](src/cdp/host-injector.mjs)）**：改用 `textContent` 并限定扫描目标容器，取消无变化态重复回调与高频 `localStorage` 盲写；
+  - **隐藏窗口 0 GPU 动画与光晶合成优化（[host-injector.mjs](src/cdp/host-injector.mjs)、[host-theme-runtime.mjs](src/cdp/host-theme-runtime.mjs)、[light-crystal-labs/](src/cdp/light-crystal-labs/)）**：监听 `visibilitychange` 通过 `html[data-gk-hidden="1"]` 零开销暂停全部 CSS 动画与后台 Canvas 定时器；优化光晶折射透镜作用域与 `prism-fan` 光晕实现；
+  - **DOM 观测器读写分相与增量处理**：主界面主题扫描采用读-写分相消除布局抖动，几何测量结合 `ResizeObserver` 缓存，表情扫描按脏节点增量更新；
+  - **双子星座与 4K 开屏 Canvas 渲染调优（[twin-constellation.mjs](src/cdp/twin-constellation.mjs)、[host-startup-runtime.mjs](src/cdp/host-startup-runtime.mjs)）**：分离旋转矢量环与静止柔光底环避免每帧滤镜重算，全屏 Canvas 上限按 `Math.min(2, dpr)` 合批绘制；
+  - **ASAR 内存与后端 IO 瘦身（[host-asar-patcher.mjs](src/host-asar-patcher.mjs)、[startup-asar-patcher.mjs](src/startup-asar-patcher.mjs)、[activity-tracker.mjs](src/activity-tracker.mjs)、[gemineko-runtime.js](src/theme/gemineko-runtime.js)）**：ASAR 状态校验改为按需抽取目标条目（内存占用由数百 MB 降至 `<2MB`）；Sidecar 前端优先订阅 `/api/events` SSE 推送替代 1s 高频轮询；活动追踪增加目录列表与 `transcript.jsonl` 解析缓存。
+
+### Fixed
+- **修复 SSE 热重载与卸载 `ReferenceError` 全量泄漏（[host-injector.mjs](src/cdp/host-injector.mjs)）**：补齐 `reloadInFlight` / `reloadAbortCtrl` 声明，修复热重载失效与 `__GEMINEKO_CDP_UNMOUNT__()` 中断导致的监听器/定时器/子引擎泄漏；
+- **修复自定义开机视频配置被静默丢弃（[host-theme-runtime.mjs](src/cdp/host-theme-runtime.mjs)）**：`sanitizeLocalCfg` 保留 `startup.style` 与 `startup.customVideoPath`，修复自定义视频回退为默认星穹开屏的问题；
+- **修复路由切换 `pollActivity` 轮询裂变倍增（[host-injector.mjs](src/cdp/host-injector.mjs)）**：引入世代号与 `AbortController` 阻断多条并行轮询链；
+- **修复配额过点重置被旧面板快照遮蔽（[quota-context-monitor.mjs](src/theme/quota-context-monitor.mjs)）**：优先校验 `resetAtMs` 失效边界，避免配额恢复后仍误报低配额；
+- **修复 `plugin:` 协议跨端口桥接失效与右侧面板主题不同步（[host-theme-runtime.mjs](src/cdp/host-theme-runtime.mjs)、[gemineko-runtime.js](src/theme/gemineko-runtime.js)、[theme-workshop.js](src/theme/theme-workshop.js)）**：在主窗口与侧栏桥接白名单补齐 Antigravity 2.0 Sidecar iframe 使用的 `plugin:` 协议；统一 Swarm 面板新增 SSE 断线重拉与定时 `/api/gemineko-endpoint` 端点变更主动自愈切换，确保 Sidecar 重启换端口后左中右三栏实时同步深浅色；修复 `requireInlineConfirm` 3.5 秒超时自动取消时遗留黄色提示条的问题。
+- **冷启窗口首帧深空底色融合与隐私脱敏增强（[host-asar-patcher.mjs](src/host-asar-patcher.mjs)、[host-i18n-runtime.mjs](src/cdp/host-i18n-runtime.mjs)）**：`host-asar` 升至 `v0.8.5`，在 Electron `browser-window-created` 瞬间写入深空底色与 `titleBarOverlay` 融合以消除冷启瞬白；开启隐工作区脱敏模式时同步遮蔽首页欢迎语中的真实用户名。
+- **清理 Sidecar 冗余重复路由与修复多项运行时细节（[server.mjs](src/sidecar/server.mjs)、[host-theme-runtime.mjs](src/cdp/host-theme-runtime.mjs)、[host-startup-runtime.mjs](src/cdp/host-startup-runtime.mjs)、[host-model-reasoning-runtime.mjs](src/cdp/host-model-reasoning-runtime.mjs)、[host-voice-runtime.mjs](src/cdp/host-voice-runtime.mjs)、[gemineko-theme.css](src/theme/gemineko-theme.css)）**：删除约 270 行重复路由块；补齐 `allowedTabs` 对 `'widgets'` 的支持与 `postMessage` 来源校验；修复 `AudioContext` 泄漏、`quick-flash` 节拍钳位、`calcEffortFromPointer` 预览坐标错位、`localStorage` 异常兜底、代码折叠流式漏判及 CSS 变量名 `--gn-hive-accent-2` 拼写错误。
+
 ## [0.9.5] - 2026-11-30
 
 ### Added & Changed
