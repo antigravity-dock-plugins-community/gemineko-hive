@@ -12,7 +12,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { getDefaultRuntimeEndpointPath } from '../host-asar-patcher.mjs';
 import { BRAND_META } from '../meta/brand.mjs';
 import {
   ALLOWED_PRESETS,
@@ -331,8 +330,16 @@ function summarizeWidgetPack(pack, activeId = '') {
  *   execGhImpl?: (args: string[]) => Promise<{ stdout: string, stderr: string }>,
  * }} [options]
  */
+function resolveDefaultRuntimeEndpointPath() {
+  const envData = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const baseDir = envData
+    ? path.resolve(envData)
+    : path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'gemineko-hive');
+  return path.join(baseDir, 'runtime-endpoint.json');
+}
+
 export function createThemeStudioHandler(options = {}) {
-  const endpointPath = options.endpointPath || process.env.GEMINEKO_RUNTIME_ENDPOINT || getDefaultRuntimeEndpointPath();
+  const endpointPath = options.endpointPath || process.env.GEMINEKO_RUNTIME_ENDPOINT || resolveDefaultRuntimeEndpointPath();
   const fetchFn = options.fetchImpl || globalThis.fetch;
   const execGhFn = options.execGhImpl || (async (args) => execFileAsync('gh', args, { timeout: 15000, windowsHide: true }));
 

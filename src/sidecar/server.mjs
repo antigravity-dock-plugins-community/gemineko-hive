@@ -64,7 +64,6 @@ import {
   compileFreshStartupPreviewData,
 } from './dev-hot-reload.mjs';
 import { createGithubPulseService } from './github-pulse.mjs';
-import { createSelfUpdaterService } from './self-updater.mjs';
 
 const execFileAsync = promisify(execFile);
 const PY_RESIZE_APNG = String.raw`
@@ -634,52 +633,61 @@ export async function createHiveSidecarServer(options = {}) {
     fetchImpl: options.fetchImpl,
     disableNetwork: options.disableNetwork,
   });
-  const selfUpdater = createSelfUpdaterService({
-    repoRoot: options.selfUpdateTargetDir ? path.resolve(options.selfUpdateTargetDir) : REPO_ROOT,
-    currentVersion: options.currentVersion || BRAND_META.version,
-    githubPulse,
-    fetchFn: options.fetchImpl,
-    extractFn: options.selfUpdateExtractFn,
-    allowGitRepo: options.allowSelfUpdateInGitRepo === true,
-    onProgress: (st) => {
-      broadcastSse('self-update-progress', st);
-    },
-    onAfterFilesUpdated: async () => {
-      const out = { nativePatched: false, asarUpdateHint: '' };
-      try {
-        const nativeSt = getNativePatchStatus({
-          swarmDir: swarmPaths.swarmBoardDir,
-          bundlePath: swarmPaths.bundlePath,
-          spritesSourceDir: swarmPaths.spritesSourceDir,
-          logoPngPath: swarmPaths.logoPngPath,
-        });
-        if (nativeSt.swarmExists && nativeSt.bundleBuilt && (nativeSt.patched || nativeSt.logoBackupExists)) {
-          applyNativePatch({
-            swarmDir: swarmPaths.swarmBoardDir,
-            bundlePath: swarmPaths.bundlePath,
-            spritesSourceDir: swarmPaths.spritesSourceDir,
-            logoPngPath: swarmPaths.logoPngPath,
-          });
-          out.nativePatched = true;
-        }
-      } catch {
-        /* 忽略原生 Swarm 同步异常 */
-      }
-      try {
-        const hAsar = hostAsarMod && !managedByAgyDock ? hostAsarMod.getHostAsarStatus(options.hostAsarOpts) : null;
-        if (hAsar?.patched && !hAsar?.upToDate) {
-          out.asarUpdateHint = '检测到新版 0ms 宿主引导补丁，可在「精细工坊」一键同步刷新 app.asar。';
-        }
-      } catch {
-        /* ignore */
-      }
-      return out;
-    },
-    scheduleRestart: (reason) => scheduleSidecarRestart(reason),
-  });
+  let selfUpdater = null;
+  if (!managedByAgyDock) {
+    try {
+      const { createSelfUpdaterService } = await import('./self-updater.mjs');
+      selfUpdater = createSelfUpdaterService({
+        repoRoot: options.selfUpdateTargetDir ? path.resolve(options.selfUpdateTargetDir) : REPO_ROOT,
+        currentVersion: options.currentVersion || BRAND_META.version,
+        githubPulse,
+        fetchFn: options.fetchImpl,
+        extractFn: options.selfUpdateExtractFn,
+        allowGitRepo: options.allowSelfUpdateInGitRepo === true,
+        onProgress: (st) => {
+          broadcastSse('self-update-progress', st);
+        },
+        onAfterFilesUpdated: async () => {
+          const out = { nativePatched: false, asarUpdateHint: '' };
+          try {
+            const nativeSt = getNativePatchStatus({
+              swarmDir: swarmPaths.swarmBoardDir,
+              bundlePath: swarmPaths.bundlePath,
+              spritesSourceDir: swarmPaths.spritesSourceDir,
+              logoPngPath: swarmPaths.logoPngPath,
+            });
+            if (nativeSt.swarmExists && nativeSt.bundleBuilt && (nativeSt.patched || nativeSt.logoBackupExists)) {
+              applyNativePatch({
+                swarmDir: swarmPaths.swarmBoardDir,
+                bundlePath: swarmPaths.bundlePath,
+                spritesSourceDir: swarmPaths.spritesSourceDir,
+                logoPngPath: swarmPaths.logoPngPath,
+              });
+              out.nativePatched = true;
+            }
+          } catch {
+            /* 忽略原生 Swarm 同步异常 */
+          }
+          try {
+            const hAsar = hostAsarMod && !managedByAgyDock ? hostAsarMod.getHostAsarStatus(options.hostAsarOpts) : null;
+            if (hAsar?.patched && !hAsar?.upToDate) {
+              out.asarUpdateHint = '检测到新版 0ms 宿主引导补丁，可在「精细工坊」一键同步刷新 app.asar。';
+            }
+          } catch {
+            /* ignore */
+          }
+          return out;
+        },
+        scheduleRestart: (reason) => scheduleSidecarRestart(reason),
+      });
+    } catch {
+      selfUpdater = null;
+    }
+  }
   let autoUpdateTimer = null;
   const autoUpdateCheckAllowed =
     !managedByAgyDock &&
+    Boolean(selfUpdater) &&
     (options.autoUpdateCheck === true ||
       (options.disableNetwork !== true && options.port === undefined && !process.env.NODE_TEST_CONTEXT));
   if (autoUpdateCheckAllowed && themeStore.get()?.updater?.autoCheck !== false) {
@@ -689,7 +697,7 @@ export async function createHiveSidecarServer(options = {}) {
         const curCfg = themeStore.get();
         if (curCfg?.updater?.autoCheck === false) return;
         const gh = await githubPulse.getStatus({ forceRefresh: false });
-        if (gh?.hasUpdate && curCfg?.updater?.autoInstall === true && selfUpdater.getStatus().canSelfUpdate) {
+        if (gh?.hasUpdate && curCfg?.updater?.autoInstall === true && selfUpdater?.getStatus().canSelfUpdate) {
           await selfUpdater.runUpdate({ trigger: 'auto-startup', targetVersion: gh.latestVersion });
         }
       } catch {
@@ -1902,9 +1910,10 @@ export async function createHiveSidecarServer(options = {}) {
       sendJson(res, 200, {
         ok: true,
         managedByAgyDock,
-        updater: managedByAgyDock
-          ? { canSelfUpdate: false, state: 'disabled', reason: 'managed-by-agy-dock' }
-          : selfUpdater.getStatus(),
+        updater:
+          managedByAgyDock || !selfUpdater
+            ? { canSelfUpdate: false, state: 'disabled', reason: managedByAgyDock ? 'managed-by-agy-dock' : 'self-updater-unavailable' }
+            : selfUpdater.getStatus(),
         github: gh,
         config: themeStore.get()?.updater || { autoCheck: true, autoInstall: false },
       });
@@ -1916,7 +1925,7 @@ export async function createHiveSidecarServer(options = {}) {
         sendJson(res, 403, { ok: false, error: 'Missing or invalid X-Sidecar-Token' });
         return;
       }
-      if (managedByAgyDock) {
+      if (managedByAgyDock || !selfUpdater) {
         sendJson(res, 400, { ok: false, managedByAgyDock, error: 'AGY Dock 托管模式下请通过插件市场更新' });
         return;
       }

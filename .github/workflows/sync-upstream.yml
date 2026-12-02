@@ -2,7 +2,7 @@ name: Sync Upstream Gemineko Hive
 
 on:
   schedule:
-    - cron: '25 4 * * *' # 每天北京时间 12:25 自动检查一次上游新版
+    - cron: '23 15 * * *' # 每天北京时间 23:23 左右自动检查一次上游新版（避开整点/刻钟调度高峰）
   workflow_dispatch:
     inputs:
       target_tag:

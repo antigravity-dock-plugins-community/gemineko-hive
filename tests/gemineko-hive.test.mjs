@@ -8531,6 +8531,7 @@ test('AGY Dock 托管模式与纯净打包产物校验（无 app.asar / taskkill
   assert.equal(pkgRes.manifest.command, 'node');
   assert.equal(pkgRes.manifest.hasSettings, true);
   assert.equal(pkgRes.manifest.settingsEntry, 'settings.html');
+  assert.deepEqual(pkgRes.manifest.categories, ['ui', 'fun']);
   assert.ok(fs.existsSync(pkgRes.zipPath), '应生成 AGY Dock .zip 压缩包');
 
 

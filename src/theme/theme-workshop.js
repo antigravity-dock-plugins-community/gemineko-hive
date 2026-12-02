@@ -1588,6 +1588,8 @@ export function createThemeWorkshopController(deps) {
     const generatedShareCode = state.exportedPack?.shareCode || '';
     const generatedShareName = state.exportedPack?.pack?.name || '当前皮肤';
 
+    const isAgyDock = Boolean(window.__GEMINEKO_MANAGED_BY_AGY_DOCK__ || state.hostAsar?.managedByAgyDock);
+
     return `
       <div class="gn-store-hero">
         <div class="gn-store-hero-meta">
@@ -1595,7 +1597,7 @@ export function createThemeWorkshopController(deps) {
           <span class="gn-store-hero-sub">${verTxt} · 人人都能 30 秒捏皮肤、发口令给好友一键穿上</span>
         </div>
         <div class="gn-store-hero-btns">
-          ${gh.hasUpdate && state.selfUpdate?.canSelfUpdate !== false ? `<button type="button" class="gn-pill is-primary" data-ws-act="self-update" ${state.selfUpdatePending ? 'disabled' : ''}>${state.selfUpdatePending ? '⏳ 更新中...' : `⚡ 一键更新 v${escWorkshopHtml(gh.latestVersion)}`}</button>` : ''}
+          ${!isAgyDock && gh.hasUpdate && state.selfUpdate?.canSelfUpdate !== false ? `<button type="button" class="gn-pill is-primary" data-ws-act="self-update" ${state.selfUpdatePending ? 'disabled' : ''}>${state.selfUpdatePending ? '⏳ 更新中...' : `⚡ 一键更新 v${escWorkshopHtml(gh.latestVersion)}`}</button>` : ''}
           <button type="button" class="gn-pill gn-mcp-cta" data-ws-act="launch-mcp-studio" title="自动打开 Antigravity 新会话并预填 AI 捏皮肤指令前缀">🤖 AI 帮我捏皮肤</button>
           <button type="button" class="gn-pill" data-ws-act="focus-import" title="粘贴好友口令或拖入皮肤文件 1 秒穿上">🎁 装好友皮肤</button>
           <button type="button" class="gn-pill is-primary" data-ws-act="focus-share" title="零代码生成皮肤口令发给好友或投稿">✨ 分享我的皮肤</button>
@@ -1915,10 +1917,22 @@ export function createThemeWorkshopController(deps) {
   }
 
   function renderAutoUpdateCardHtml(c) {
-    const updCfg = c.updater || { autoCheck: true, autoInstall: false };
+    const isAgyDock = Boolean(window.__GEMINEKO_MANAGED_BY_AGY_DOCK__ || state.hostAsar?.managedByAgyDock);
     const gh = state.github || {};
+    const curVer = escWorkshopHtml(gh.currentVersion || state.brand?.version || '1.0.5');
+    if (isAgyDock) {
+      return `
+        <div class="gn-ws-card">
+          <div class="gn-ws-card-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span>🚀 9. 版本与更新（AGY Dock 托管）</span>
+            <button type="button" class="gn-pill" data-ws-ext="${escWorkshopHtml(gh.releaseUrl || gh.releasesUrl || 'https://github.com/AEmbers/gemineko-hive/releases')}">📋 发行日志 ↗</button>
+          </div>
+          <div class="gn-ws-sub">当前版本 v${curVer} · 已由 <strong>AGY Dock</strong> 统一托管版本检测与一键更新，请在「插件市场 / 我的插件」中检查更新（自动完整保留你的配置、皮肤与控件槽位）。</div>
+        </div>
+      `;
+    }
+    const updCfg = c.updater || { autoCheck: true, autoInstall: false };
     const st = state.selfUpdate || {};
-    const curVer = escWorkshopHtml(gh.currentVersion || state.brand?.version || '1.0.0');
     const latestVer = escWorkshopHtml(gh.latestVersion || curVer);
     const hasUpdate = Boolean(gh.hasUpdate);
     const canSelfUpdate = st.canSelfUpdate !== false;
