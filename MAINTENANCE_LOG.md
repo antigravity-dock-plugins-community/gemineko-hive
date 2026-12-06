@@ -1,5 +1,21 @@
 # Gemineko Hive · 基米窝 维护日志
 
+## [v1.0.5-ci.1] - 2026-12-06 12:28
+
+### Summary
+- 修复 `antigravity-dock-plugins-community/gemineko-hive` 仓库 `.github/workflows/sync-upstream.yml` 上游自动同步失败问题：
+  - 将 `git fetch upstream --tags --prune` 改为隔离命名空间拉取（`+refs/heads/*:refs/remotes/upstream/*` 与 `+refs/tags/*:refs/upstream-tags/*`），并以 `refs/upstream-tags/$UPSTREAM_TAG` 进行祖先判断与合并，彻底解决本地发布标签 `v1.0.4` 与上游 `v1.0.4` 同名不同提交导致的 `would clobber existing tag` 报错；
+  - 在 `--force-with-lease` 推送前补充 `git fetch origin "$BRANCH" || true`；
+  - 排查确认仓库 Actions 权限 `can_approve_pull_request_reviews: false` 会拦截自动创建草稿 PR（待用户确认后一并在 GitHub 开启权限并推送工作流修复）。
+
+### Files Changed
+- `.github/workflows/sync-upstream.yml`（仓库工作流）与 `MAINTENANCE_LOG.md` — 隔离上游标签命名空间并强化推送前分支同步。
+
+### Verification
+- `python -c "import yaml; yaml.safe_load(open('.github/workflows/sync-upstream.yml', encoding='utf-8'))"` -> YAML 语法校验通过。
+- 本地使用隔离标签命名空间从 `AEmbers/gemineko-hive` 拉取并模拟合并 `refs/upstream-tags/v1.2.4` -> 拉取成功零冲突报错，差异对比正常，`v1.0.4` 指向各自独立提交未互相覆盖。
+- `node --test test\windows-hide.test.mjs test\minibar-and-agy-dock.test.mjs` -> `5/5` 全部通过（0 失败，0 跳过）。
+
 ## [v1.0.5] - 2026-12-03 01:03
 
 ### Summary
