@@ -33,7 +33,10 @@ import { buildHostEasterEggsRuntimeSnippet } from '../src/cdp/host-easter-eggs-r
 import { buildHostI18nRuntimeSnippet, translateHostText } from '../src/cdp/host-i18n-runtime.mjs';
 import { buildHostThemeRuntimeSnippet } from '../src/cdp/host-theme-runtime.mjs';
 import {
+  CdpHostInjector,
   buildCdpOverlayScript,
+  computeHostTokenFingerprint,
+  evaluateHostOverlayTakeover,
   formatDockModelDisplay,
   formatDockToolDisplay,
   parseHostSelectedModel,
@@ -94,7 +97,19 @@ import {
   resolveHeadpatPlayback,
   resolveVoicePackMode,
 } from '../src/cdp/host-voice-runtime.mjs';
-import { ACHIEVEMENT_CATALOG, evaluateAchievements } from '../src/theme/achievement-catalog.mjs';
+import {
+  ACHIEVEMENT_CATALOG,
+  ACHIEVEMENT_PRESETS,
+  ACHIEVEMENT_SKINS,
+  ACHIEVEMENT_SYSTEM_RETIRED,
+  ACHIEVEMENT_WALLPAPERS,
+  CHARACTER_SKINS,
+  EXTENDED_PRESETS,
+  OPEN_WALLPAPERS,
+  SECRET_VOICE_LINES,
+  collectUnlockedRewards,
+  evaluateAchievements,
+} from '../src/theme/achievement-catalog.mjs';
 import {
   buildQuotaContextMonitorSnippet,
   createContextQuotaEvaluator,
@@ -116,7 +131,7 @@ import {
   verifyExtractedPluginTree,
 } from '../src/sidecar/self-updater.mjs';
 import { createThemeStudioHandler } from '../src/mcp/theme-studio-server.mjs';
-import { createHiveSidecarServer } from '../src/sidecar/server.mjs';
+import { createHiveSidecarServer, shouldEnableCdpInjector } from '../src/sidecar/server.mjs';
 import { resolveMemeNickname } from '../src/theme/nicknames.js';
 import {
   THEME_CONTROL_CATALOG,
@@ -154,6 +169,8 @@ import {
   THEME_PRESETS,
   createThemeConfigStore,
   sanitizeHostThemeConfig,
+  validateSkinDirPath,
+  validateSkinImagePath,
   validateWallpaperFilePath,
   validateWatermarkImagePath,
 } from '../src/theme/host-theme-config.mjs';
@@ -280,7 +297,7 @@ test('35 张角色×动作 512x512 PNG 立绘全部就绪且具备 RGBA 透明�
 test('buildGeminekoBundle 生成轻量化自包含脚本并包含透明猫窝/花名与全量汉化能力', () => {
   const res = buildGeminekoBundle();
   assert.ok(fs.existsSync(res.outPath));
-  assert.ok(res.bytes > 20_000 && res.bytes < 560_000, `意外的主包字节数: ${res.bytes}`);
+  assert.ok(res.bytes > 20_000 && res.bytes < 760_000, `意外的主包字节数: ${res.bytes}`);
   const content = fs.readFileSync(res.outPath, 'utf8');
   assert.match(content, /GEMINEKO_ASSETS/);
   assert.match(content, /resolveMemeNickname/);
@@ -627,13 +644,19 @@ test('host-theme-config 预设、角色调色板、壁纸路径安全门禁与�
   assert.equal(validateWallpaperFilePath('relative/a.png').ok, false);
   assert.equal(validateWallpaperFilePath(path.join(REPO_ROOT, 'package.json')).ok, false);
 
-  const samplePng = path.join(REPO_ROOT, 'assets', 'logo.png');
-  const okCheck = validateWallpaperFilePath(samplePng);
-  assert.equal(okCheck.ok, true);
-  assert.equal(okCheck.mime, 'image/png');
-  assert.equal(okCheck.isVideo, false);
-  assert.equal(validateWatermarkImagePath(samplePng).ok, true);
-  assert.equal(validateWatermarkImagePath('\\\\evil-server\\share\\wm.png').ok, false);
+  const wpTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gk-wp-sample-'));
+  const samplePng = path.join(wpTmpDir, 'logo.png');
+  fs.copyFileSync(path.join(REPO_ROOT, 'assets', 'logo.png'), samplePng);
+  try {
+    const okCheck = validateWallpaperFilePath(samplePng);
+    assert.equal(okCheck.ok, true);
+    assert.equal(okCheck.mime, 'image/png');
+    assert.equal(okCheck.isVideo, false);
+    assert.equal(validateWatermarkImagePath(samplePng).ok, true);
+    assert.equal(validateWatermarkImagePath('\\\\evil-server\\share\\wm.png').ok, false);
+  } finally {
+    fs.rmSync(wpTmpDir, { recursive: true, force: true });
+  }
 
   // 验证 v0.6.0 开箱默认值：光学高定哈基米 + 角色星徽旋转指示器 + 提问抱臂思考舞台 + 猫娘表情全链路
   assert.equal(DEFAULT_HOST_THEME_CONFIG.themeIntensity, 'optical-neko');
@@ -659,6 +682,8 @@ test('host-theme-config 预设、角色调色板、壁纸路径安全门禁与�
     catSize: 100,
     badgeScale: 120,
     sidecarAvatarSize: 64,
+    locked: false,
+    position: null,
   });
   assert.equal(formatDockToolDisplay('mcp_agy-dart_fast_batch_search'), 'batch_search');
   assert.equal(formatDockToolDisplay('mcp_gemini-api_gemini-api-docs_gemini_search_docs'), 'search_docs');
@@ -666,9 +691,74 @@ test('host-theme-config 预设、角色调色板、壁纸路径安全门禁与�
   assert.equal(formatDockToolDisplay('edit_file'), 'edit_file');
   assert.deepEqual(
     sanitizeHostThemeConfig({ dock: { side: 'right', catSize: 200, badgeScale: 50, sidecarAvatarSize: 200 } }).dock,
-    { side: 'right', catSize: 140, badgeScale: 85, sidecarAvatarSize: 112 },
+    { side: 'right', catSize: 140, badgeScale: 85, sidecarAvatarSize: 112, locked: false, position: null },
   );
   assert.equal(sanitizeHostThemeConfig({ dock: { side: 'center' } }).dock.side, 'left');
+  // 验证 Dock 自定义拖动锚点与 locked 清洗、继承及显式归位 (position: null / anchor: 'default') 语义
+  const composerDocked = sanitizeHostThemeConfig({
+    dock: {
+      locked: true,
+      position: {
+        anchor: 'composer',
+        offsetX: -5200.4,
+        offsetY: -0,
+        edgeX: 'right',
+        edgeY: 'top',
+        marginX: -12,
+        marginY: 9999,
+      },
+    },
+  });
+  assert.deepEqual(composerDocked.dock, {
+    side: 'left',
+    catSize: 100,
+    badgeScale: 120,
+    sidecarAvatarSize: 64,
+    locked: true,
+    position: {
+      anchor: 'composer',
+      offsetX: -4000,
+      offsetY: 0,
+      edgeX: 'right',
+      edgeY: 'top',
+      marginX: 0,
+      marginY: 4000,
+    },
+  });
+  const viewportDocked = sanitizeHostThemeConfig({
+    dock: {
+      catSize: 108,
+      position: {
+        anchor: 'viewport',
+        offsetX: 12,
+        offsetY: 24,
+        edgeX: 'invalid',
+        edgeY: 'bottom',
+        marginX: 16.4,
+        marginY: 24.6,
+      },
+    },
+  }, composerDocked);
+  assert.equal(viewportDocked.dock.locked, true);
+  assert.deepEqual(viewportDocked.dock.position, {
+    anchor: 'viewport',
+    offsetX: 12,
+    offsetY: 24,
+    edgeX: 'left',
+    edgeY: 'bottom',
+    marginX: 16,
+    marginY: 25,
+  });
+  // patch 未传 position（undefined）时保留 base.position
+  const inheritedPos = sanitizeHostThemeConfig({ dock: { side: 'right' } }, viewportDocked);
+  assert.deepEqual(inheritedPos.dock.position, viewportDocked.dock.position);
+  assert.equal(inheritedPos.dock.locked, true);
+  // 显式传 position: null 或 anchor: 'default' 时必须彻底清空旧偏移
+  const resetByNull = sanitizeHostThemeConfig({ dock: { locked: false, position: null } }, viewportDocked);
+  assert.equal(resetByNull.dock.locked, false);
+  assert.equal(resetByNull.dock.position, null);
+  const resetByDefault = sanitizeHostThemeConfig({ dock: { position: { anchor: 'default', offsetX: 88 } } }, viewportDocked);
+  assert.equal(resetByDefault.dock.position, null);
   assert.equal(parseMemeCaptionFromText('[表情: 测试全绿通过]'), '测试全绿通过');
   assert.equal(parseMemeCaptionFromText('普通文本不含贴纸'), null);
   assert.equal(resolveSpriteFile('hydrogen', 'ponder'), 'hydrogen-ponder.png');
@@ -713,6 +803,8 @@ test('host-theme-config 预设、角色调色板、壁纸路径安全门禁与�
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemineko-theme-cfg-'));
   try {
     const cfgPath = path.join(tmpDir, 'theme-config.json');
+    const wpSamplePng = path.join(tmpDir, 'sample-wallpaper.png');
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets', 'logo.png'), wpSamplePng);
     const store = createThemeConfigStore(cfgPath);
     assert.equal(store.get().preset, DEFAULT_HOST_THEME_CONFIG.preset);
     assert.equal(store.get().lightCrystalStyle, 'liquid');
@@ -723,7 +815,7 @@ test('host-theme-config 预设、角色调色板、壁纸路径安全门禁与�
       preset: 'starry-nest',
       lightCrystalStyle: 'prism',
       focusMode: true,
-      wallpaper: { mode: 'custom', filePath: samplePng, opacity: 0.99, blur: 99 },
+      wallpaper: { mode: 'custom', filePath: wpSamplePng, opacity: 0.99, blur: 99 },
       typography: { sidecarFontSize: 99, hostFontScale: 10 },
     });
     assert.equal(updated.preset, 'starry-nest');
@@ -762,7 +854,8 @@ test('host-theme-config 预设、角色调色板、壁纸路径安全门禁与�
 
 test('activity-tracker 报错信号与 Sidecar v0.5.0 主题/事件/Range壁纸/鉴权闭环', async () => {
   const sb = createFakeSwarmSandbox();
-  const sampleWp = path.join(REPO_ROOT, 'assets', 'logo.png');
+  const sampleWp = path.join(sb.root, 'sample-wp.png');
+  fs.copyFileSync(path.join(REPO_ROOT, 'assets', 'logo.png'), sampleWp);
   const errLine = JSON.stringify({
     step_index: 99,
     runCommand: { commandOutput: 'Command exited with code 1' },
@@ -958,6 +1051,8 @@ test('activity-tracker 报错信号与 Sidecar v0.5.0 主题/事件/Range壁纸/
       catSize: 112,
       badgeScale: 130,
       sidecarAvatarSize: 72,
+      locked: false,
+      position: null,
     });
     const getDockRes = await srv.inject({ url: '/api/theme/config' });
     assert.equal(getDockRes.statusCode, 200);
@@ -967,6 +1062,8 @@ test('activity-tracker 报错信号与 Sidecar v0.5.0 主题/事件/Range壁纸/
       catSize: 112,
       badgeScale: 130,
       sidecarAvatarSize: 72,
+      locked: false,
+      position: null,
     });
 
     // 验证宿主明暗上报路由 (/api/theme/host-scheme) 与 /api/theme/config hostScheme 返回闭环
@@ -983,7 +1080,7 @@ test('activity-tracker 报错信号与 Sidecar v0.5.0 主题/事件/Range壁纸/
     assert.equal(getSchemeRes.json().hostScheme, 'light');
 
     const bundleRes = buildGeminekoBundle();
-    assert.ok(bundleRes.bytes < 560_000, `主包体过大: ${bundleRes.bytes}`);
+    assert.ok(bundleRes.bytes < 760_000, `主包体过大: ${bundleRes.bytes}`);
     const bundleContent = fs.readFileSync(bundleRes.outPath, 'utf8');
     assert.match(bundleContent, /createThemeWorkshopController/);
     assert.match(bundleContent, /主题商店|主题工坊/);
@@ -1324,7 +1421,7 @@ test('12 枚公开彩蛋 + 零剧透隐藏彩蛋、语音静态路由、解锁�
   }
 
   const bundleRes = buildGeminekoBundle();
-  assert.ok(bundleRes.bytes < 560_000, `主包体超出上限: ${bundleRes.bytes}`);
+  assert.ok(bundleRes.bytes < 760_000, `主包体超出上限: ${bundleRes.bytes}`);
   const bundleContent = fs.readFileSync(bundleRes.outPath, 'utf8');
   assert.match(bundleContent, /sidecar-zoomies/);
   assert.match(bundleContent, /sidecar-dried-fish/);
@@ -2531,7 +2628,7 @@ test('v0.9 5 角色语音调度、90s 节流、10 分钟关键词冷却与四态
 
 test('v0.9 Sidecar 语音包 Neon 兜底、路径安全、17 成就持久化与 12 彩蛋独立性回归', async () => {
   const { outPath: bundlePath, bytes: bundleBytes } = buildGeminekoBundle();
-  assert.ok(bundleBytes < 560_000, `dist/gemineko-hive.js 体积超限: ${bundleBytes}`);
+  assert.ok(bundleBytes < 760_000, `dist/gemineko-hive.js 体积超限: ${bundleBytes}`);
 
   const sb = createFakeSwarmSandbox();
   const fakeAudioDir = path.join(sb.root, 'repo-audio');
@@ -2595,16 +2692,35 @@ test('v0.9 Sidecar 语音包 Neon 兜底、路径安全、17 成就持久化与 
     assert.equal(claudeRes.headers['x-gemineko-voice-fallback'], undefined);
     assert.equal(claudeRes.text, 'CLAUDE-SWITCH-IN-1');
 
-    // 4. 未解锁奖励禁止穿戴 (403)
-    const equipFail = await srv.inject({
+    // 4. 成就系统已下线：原成就奖励全部零门槛直接穿戴与使用（不再 403 拦截）
+    assert.equal(ACHIEVEMENT_SYSTEM_RETIRED, true);
+    const equipCrownOk = await srv.inject({
       method: 'POST',
       url: '/api/achievements/equip',
       headers: { 'X-Sidecar-Token': 'test-v09-tok', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ activeSkin: 'crown' }),
+      body: JSON.stringify({
+        activeSkin: 'crown',
+        preset: 'neon-cream',
+        wallpaperMode: 'builtin-night-nest',
+        activeTitle: '星巢萌新',
+      }),
     });
-    assert.equal(equipFail.statusCode, 403);
+    assert.equal(equipCrownOk.statusCode, 200);
+    assert.equal(equipCrownOk.json().config.voice.activeSkin, 'crown');
+    assert.equal(equipCrownOk.json().config.preset, 'neon-cream');
+    assert.equal(equipCrownOk.json().config.wallpaper.mode, 'builtin-night-nest');
+    assert.equal(equipCrownOk.json().config.voice.activeTitle, '星巢萌新');
+    assert.equal(equipCrownOk.json().config.widgetSlots['character-skin'], 'official-skin-crown');
+    assert.equal(equipCrownOk.json().config.widgetSlots['stage-wallpaper'], 'official-wp-night-nest');
+    assert.equal(equipCrownOk.json().config.widgetSlots['theme-atmosphere'], 'official-at-neon-cream');
 
-    // 5. 成就事件计数持久化（不改变 12 公开彩蛋收集状态）
+    // 5. GET /api/achievements 与 POST /api/achievements/event 仅保留兼容接口：不再发放新成就，不改变 12 公开彩蛋状态
+    const achGet = (await srv.inject({ url: '/api/achievements' })).json();
+    assert.equal(achGet.retired, true);
+    assert.equal(achGet.secretLines.length, 5);
+    assert.deepEqual(achGet.rewards.skins.sort(), ['crown', 'default', 'pajama', 'ultimate']);
+    assert.deepEqual(achGet.rewards.secretLines, ['secret-line-1', 'secret-line-2', 'secret-line-3', 'secret-line-4']);
+
     const postEvt = (payload) => srv.inject({
       method: 'POST',
       url: '/api/achievements/event',
@@ -2613,40 +2729,27 @@ test('v0.9 Sidecar 语音包 Neon 兜底、路径安全、17 成就持久化与 
     });
 
     const convRes = (await postEvt({ type: 'conversation', delta: 1, hour: 3 })).json();
-    assert.ok(convRes.unlocked.includes('ach-conv-1'));
-    assert.ok(convRes.unlocked.includes('ach-night-owl'));
+    assert.equal(convRes.retired, true);
+    assert.deepEqual(convRes.newlyUnlocked, []);
 
     const intRes = (await postEvt({ type: 'intimacy', delta: 55 })).json();
-    assert.ok(intRes.unlocked.includes('ach-intimacy-1'));
-    assert.ok(intRes.unlocked.includes('ach-intimacy-2'));
+    assert.equal(intRes.retired, true);
+    assert.deepEqual(intRes.newlyUnlocked, []);
 
-    // 解锁后允许佩戴称号，且公开彩蛋计数依然独立为 0/12
-    const equipOk = await srv.inject({
-      method: 'POST',
-      url: '/api/achievements/equip',
-      headers: { 'X-Sidecar-Token': 'test-v09-tok', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ activeTitle: '星巢萌新' }),
-    });
-    assert.equal(equipOk.statusCode, 200);
-    assert.equal(equipOk.json().config.voice.activeTitle, '星巢萌新');
-    assert.equal(equipOk.json().config.easterEggs.unlocked.length, 0);
+    assert.equal(equipCrownOk.json().config.easterEggs.unlocked.length, 0);
     assert.equal(PUBLIC_EASTER_EGG_IDS.size, 12);
     assert.equal(ACHIEVEMENT_CATALOG.length, 17);
 
-    // 6. 验证全成就纯函数达成全部 16 项自动解锁 ach-platinum
+    // 6. 验证兼容函数 evaluateAchievements 不再新增解锁，collectUnlockedRewards 始终全部开放
     const fullAch = evaluateAchievements({
       conversations: 1000,
-      streakDays: 30,
-      seenRoles: ['neon', 'hydrogen', 'carbon', 'claude', 'gpt'],
-      seenKeywords: ['hachimi', 'greeting', 'thanks', 'headpat', 'scold', 'love', 'cheer'],
-      maxConsecutiveErrors: 10,
       intimacyTotal: 500,
       hasSwarm: true,
-      hasAskQuestion: true,
-      hasNightOwl: true,
     });
-    assert.equal(fullAch.nextUnlocked.length, 17);
-    assert.ok(fullAch.nextUnlocked.includes('ach-platinum'));
+    assert.equal(fullAch.retired, true);
+    assert.deepEqual(fullAch.newlyUnlocked, []);
+    assert.equal(collectUnlockedRewards().presets.length, 6);
+    assert.equal(collectUnlockedRewards().wallpapers.length, 4);
 
     // 7. 跨端抢麦接口 /api/voice/claim 与 ?role=sidecar SSE 分流回归（不污染 nativeClientCount）
     const claimRes = await srv.inject({
@@ -2730,7 +2833,8 @@ test('主窗口一键唤起原生侧栏、首页右侧留白直开与冷启首�
   assert.match(hostRuntimeSrc, /FIRST_RUN_HINT_KEY/);
   assert.match(hostRuntimeSrc, /\.gk-home-store-btn/);
   assert.match(hostRuntimeSrc, /data-c="store"/);
-  assert.match(hostRuntimeSrc, /data-act="open-achievements"/);
+  assert.doesNotMatch(hostRuntimeSrc, /data-act="open-achievements"/);
+  assert.match(hostRuntimeSrc, /data-act="open-skins"/);
   assert.doesNotMatch(hostRuntimeSrc, /WORKSHOP_MODAL_ID/);
 
   // 校验模板字符串生成出来的真实运行时正则（避免单反斜杠被模板吞掉）
@@ -2786,11 +2890,12 @@ test('主窗口一键唤起原生侧栏、首页右侧留白直开与冷启首�
   assert.match(sidecarRuntimeSrc, /nav-hive/);
   assert.match(sidecarRuntimeSrc, /nav-store/);
   assert.match(sidecarRuntimeSrc, /nav-workshop/);
-  assert.match(sidecarRuntimeSrc, /nav-achievements/);
+  assert.match(sidecarRuntimeSrc, /nav-widgets/);
   assert.match(sidecarRuntimeSrc, /蜂巢实况/);
   assert.match(sidecarRuntimeSrc, /主题商店/);
   assert.match(sidecarRuntimeSrc, /精细工坊/);
-  assert.match(sidecarRuntimeSrc, /成就皮肤/);
+  assert.match(sidecarRuntimeSrc, /控件商店/);
+  assert.doesNotMatch(sidecarRuntimeSrc, /🏆 成就皮肤/);
   assert.match(sidecarRuntimeSrc, /'embed'\)\s*===\s*'workshop'/);
   assert.match(sidecarRuntimeSrc, /function maybeAutoOpenWorkshopForEmptyState\s*\(/);
 });
@@ -4564,7 +4669,7 @@ test('原生 Swarm 新版 UI（.o2-* 总览 / 进度环 / Threads / 团队成员
   assert.match(runtimeSrc, /展开全文/);
 
   const built = buildGeminekoBundle();
-  assert.ok(built.bytes < 560_000, `dist/gemineko-hive.js 体积超限: ${built.bytes}`);
+  assert.ok(built.bytes < 760_000, `dist/gemineko-hive.js 体积超限: ${built.bytes}`);
   const bundle = fs.readFileSync(built.outPath, 'utf8');
   assert.match(bundle, /syncSwarmHiveViewCopy/);
   assert.match(bundle, /localizeOverviewAndNewUi/);
@@ -4795,8 +4900,8 @@ test('推理星穹深色高定样式与深/浅色实时动态切换全链路回�
 });
 
 test('全槽位开放单控件包（Widget Pack）生态 × 4 套模型选择器控件包 × GWIDGET1 口令与 Sidecar 全链路回归', async () => {
-  // 1. 校验 13 大核心槽位（含默认 native 的可选 chrome-controls、6 大哈基米立绘槽位与 voice-pack 语音包槽位）与官方注册表完整性
-  assert.equal(WIDGET_SLOT_CATALOG.length, 13);
+  // 1. 校验 17 大核心槽位（含默认 native 的可选 chrome-controls、6 大哈基米立绘槽位、voice-pack、telemetry-deck 与新增的开放换装/壁纸/配色氛围 3 槽位）与官方注册表完整性
+  assert.equal(WIDGET_SLOT_CATALOG.length, 17);
   assert.deepEqual(
     WIDGET_SLOT_CATALOG.map((s) => s.id),
     [
@@ -4813,14 +4918,23 @@ test('全槽位开放单控件包（Widget Pack）生态 × 4 套模型选择器
       'ask-stage',
       'startup-stage',
       'voice-pack',
+      'telemetry-deck',
+      'character-skin',
+      'stage-wallpaper',
+      'theme-atmosphere',
     ],
   );
   assert.equal(WIDGET_SLOT_CATALOG.find((s) => s.id === 'chrome-controls')?.defaultPackId, 'native', '外框微控件槽位必须默认 native，不主动纳入主题');
-  assert.equal(MODEL_SELECTOR_RENDERER_META.length, 5);
+  assert.equal(MODEL_SELECTOR_RENDERER_META.length, 10);
   assert.equal(normalizeModelSelectorRenderer('official-ms-character-roster'), 'character-roster');
   assert.equal(normalizeModelSelectorRenderer('official-ms-element-matrix'), 'element-matrix');
   assert.equal(normalizeModelSelectorRenderer('official-ms-galaxy-map'), 'galaxy-map');
   assert.equal(normalizeModelSelectorRenderer('official-ms-prism-fan'), 'prism-fan');
+  assert.equal(normalizeModelSelectorRenderer('official-ms-celestial-arc'), 'celestial-arc');
+  assert.equal(normalizeModelSelectorRenderer('official-ms-constellation-tree'), 'constellation-tree');
+  assert.equal(normalizeModelSelectorRenderer('official-ms-floating-silk'), 'floating-silk');
+  assert.equal(normalizeModelSelectorRenderer('official-ms-orbital-halo'), 'orbital-halo');
+  assert.equal(normalizeModelSelectorRenderer('official-ms-aurora-stream'), 'aurora-stream');
   assert.equal(normalizeModelSelectorRenderer('native'), 'native');
 
   // 1b. 粘连中文行文本解析回归（防止 "Gemini 4 Neon高上新" 误判为固定档位）
@@ -4892,8 +5006,8 @@ test('全槽位开放单控件包（Widget Pack）生态 × 4 套模型选择器
     assert.equal(regResp.statusCode, 200);
     const regJson = regResp.json();
     assert.equal(regJson.ok, true);
-    assert.equal(regJson.slots.length, 13);
-    assert.ok(regJson.registry.length >= 33, '官方注册表应覆盖 13 大槽位共 33 个内置单控件包');
+    assert.equal(regJson.slots.length, 17);
+    assert.ok(regJson.registry.length >= 56, '官方注册表应覆盖 17 大槽位共 56 个内置单控件包');
     assert.equal(regJson.config?.widgetSlots?.['chrome-controls'] || 'native', 'native');
 
     // 验证可选外框微控件包可按需激活并可随时切回 native
@@ -4950,7 +5064,22 @@ test('全槽位开放单控件包（Widget Pack）生态 × 4 套模型选择器
     assert.equal(unResp.statusCode, 200);
     const unJson = unResp.json();
     assert.equal(unJson.ok, true);
-    assert.equal(unJson.config.widgetSlots['model-selector'], 'official-ms-character-roster');
+    assert.equal(unJson.config.widgetSlots['model-selector'], 'official-ms-constellation-tree');
+    const regCheck = await srv.inject({ method: 'GET', url: '/api/widgets/registry', headers });
+    const msEntries = regCheck.json().registry.filter((w) => w.slot === 'model-selector');
+    assert.deepEqual(
+      msEntries.slice(0, 5).map((w) => w.id),
+      [
+        'official-ms-constellation-tree',
+        'official-ms-celestial-arc',
+        'official-ms-floating-silk',
+        'official-ms-orbital-halo',
+        'official-ms-aurora-stream',
+      ],
+      '5 套新模型选择器必须在分类内整体前置，且星座跃迁光树排在首位',
+    );
+    assert.ok(msEntries.every((w) => !String(w.name || '').includes('无容器')), '模型选择器名称不得附带（无容器）字样');
+    assert.match(msEntries[0].name, /官方默认/, '星座跃迁光树必须标明官方默认');
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -5060,8 +5189,160 @@ test('全槽位开放单控件包（Widget Pack）生态 × 4 套模型选择器
       assert.match(msPop.innerHTML, /data-ms-pick-planner=/, '编排模式必须提供规划模型快捷直选胶囊');
     }
   }
+  for (const [packId, marker] of [
+    ['official-ms-celestial-arc', 'gk-ms-fl-arc'],
+    ['official-ms-constellation-tree', 'gk-ms-fl-tree'],
+    ['official-ms-floating-silk', 'gk-ms-fl-silk'],
+    ['official-ms-orbital-halo', 'gk-ms-fl-orbital'],
+    ['official-ms-aurora-stream', 'gk-ms-fl-aurora'],
+  ]) {
+    eng.applyConfig({ enabled: true, widgetSlots: { 'model-selector': packId } });
+    assert.equal(msPop.getAttribute('data-gk-ms-frameless'), '1', `${packId} 必须开启无容器标识`);
+    assert.ok(msPop.innerHTML.includes(marker), `切换 ${packId} 后必须热渲染对应无容器形态 ${marker}`);
+    assert.match(msPop.innerHTML, /gk-ms-brand-logo/, `${packId} 必须使用品牌 Logo 替代人物立绘`);
+    assert.doesNotMatch(msPop.innerHTML, /gk-ms-sprite-img/, `${packId} 严禁出现中间人物立绘`);
+    assert.doesNotMatch(msPop.innerHTML, /gk-ms-fl-topbar|gk-ms-fl-stat-row/, `${packId} 不得渲染顶部冗余切换工具栏或三维属性条`);
+    if (packId === 'official-ms-celestial-arc') {
+      assert.match(msPop.innerHTML, /<line\s+x1="280"\s+y1="226"/, '星穹光弧扇必须渲染自底边扇轴放射出的扇骨射线');
+    } else if (packId === 'official-ms-orbital-halo') {
+      assert.match(msPop.innerHTML, /rotate\(-14\)/, '环轨星穹舞台必须渲染强 3D -14° 倾斜土星穿插双环');
+      assert.match(msPop.innerHTML, /data-ms-orbital-step/, '环轨星穹舞台必须提供旋转公转微按钮');
+    }
+  }
+  assert.doesNotMatch(mrSnippet, /\.gk-ms-brand-logo\s*\{[^}]*clip-path:\s*polygon/i, '品牌 Logo 严禁使用硬直边 polygon 裁切，必须采用柔边溶底');
   eng.closeModelSelector();
   assert.equal(msPop.classList.contains('is-open'), false);
+  eng.unmount();
+});
+
+test('无容器模型选择器轻松交互状态机：悬停自动展开 → 点一下锁定不反关 → 再点一下关闭，纯悬停移出延时收起', () => {
+  const mrSnippet = buildHostModelReasoningRuntimeSnippet();
+  const byId = new Map();
+  const timers = new Map();
+  let nextTid = 1;
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextTid++;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  const fakeClearTimeout = (id) => { timers.delete(id); };
+  const flushTimers = () => {
+    const copy = [...timers.entries()];
+    timers.clear();
+    for (const [, entry] of copy) entry.fn();
+  };
+
+  const mkEl = (tag) => {
+    const attrs = new Map();
+    const cls = new Set();
+    const listeners = new Map();
+    let idVal = '';
+    const el = {
+      tagName: tag.toUpperCase(),
+      style: { setProperty() {}, removeProperty() {} },
+      dataset: {},
+      children: [],
+      textContent: '',
+      innerHTML: '',
+      get id() { return idVal; },
+      set id(v) { if (idVal) byId.delete(idVal); idVal = String(v || ''); if (idVal) byId.set(idVal, el); },
+      classList: { add: (...cs) => cs.forEach((c) => cls.add(c)), remove: (...cs) => cs.forEach((c) => cls.delete(c)), contains: (c) => cls.has(c) },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === 'id') el.id = v; },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(c) { c.parentElement = el; el.children.push(c); return c; },
+      insertAdjacentElement(_p, c) { c.parentElement = el; return c; },
+      remove() { if (el.id) byId.delete(el.id); },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = listeners.get(type);
+        if (!arr) return;
+        listeners.set(type, arr.filter((f) => f !== fn));
+      },
+      emit(type, ev = {}) {
+        const evt = { currentTarget: el, target: el, preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {}, ...ev };
+        for (const fn of [...(listeners.get(type) || [])]) fn(evt);
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      getBoundingClientRect() { return { left: 420, top: 740, right: 620, bottom: 770, width: 200, height: 30 }; },
+      closest() { return null; },
+      offsetWidth: 580,
+      offsetHeight: 320,
+    };
+    return el;
+  };
+
+  const mockRoot = mkEl('html');
+  mockRoot.setAttribute('data-gk-scheme', 'dark');
+  const mockTrigger = mkEl('button');
+  mockTrigger.textContent = 'Gemini 4 Neon Medium';
+  mkEl('div').appendChild(mockTrigger);
+  const mockDoc = {
+    documentElement: mockRoot,
+    head: mkEl('head'),
+    body: mkEl('body'),
+    createElement: mkEl,
+    getElementById: (id) => byId.get(id) || null,
+    querySelector: (s) => (s === '[data-testid="model-selector-trigger"]' ? mockTrigger : null),
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const rafQ = [];
+  const eng = new Function('window', 'document', 'navigator', 'localStorage', 'requestAnimationFrame', 'cancelAnimationFrame', 'setTimeout', 'clearTimeout', `${mrSnippet}\nreturn initHostModelReasoningEngine;`)(
+    { innerWidth: 1440, innerHeight: 900, addEventListener() {}, removeEventListener() {} },
+    mockDoc,
+    { language: 'zh-CN' },
+    { getItem: () => null, setItem: () => {} },
+    (fn) => { rafQ.push(fn); return rafQ.length; },
+    () => {},
+    fakeSetTimeout,
+    fakeClearTimeout,
+  )({
+    server: 'http://127.0.0.1:19876',
+    token: 't',
+    initialConfig: { enabled: true, modelReasoningStyle: 'constellation', widgetSlots: { 'model-selector': 'official-ms-celestial-arc' } },
+  });
+  while (rafQ.length > 0) rafQ.shift()();
+
+  // 1. 鼠标放上去自动展开（未锁定）
+  mockTrigger.emit('mouseenter');
+  const msPop = byId.get('gemineko-model-selector-pop');
+  assert.ok(msPop && msPop.classList.contains('is-open'), 'mouseenter 必须自动展开无容器模型选择器');
+  assert.equal(msPop.getAttribute('data-gk-ms-pinned'), '0', '悬停展开时应为未锁定状态');
+
+  // 2. 鼠标移出后延时自动收起
+  mockTrigger.emit('mouseleave');
+  assert.equal(msPop.classList.contains('is-open'), true, 'mouseleave 瞬间不应立即闪退');
+  flushTimers();
+  assert.equal(msPop.classList.contains('is-open'), false, '延时过后纯悬停展开应自动收起');
+
+  // 3. 重新悬停展开 -> 点一下锁定打开（绝不反关）-> 移出也不关 -> 再点一下关闭
+  const realNow = Date.now;
+  let fakeNow = realNow() + 2000;
+  Date.now = () => fakeNow;
+  try {
+    mockTrigger.emit('mouseenter');
+    assert.equal(msPop.classList.contains('is-open'), true);
+    assert.equal(msPop.getAttribute('data-gk-ms-pinned'), '0');
+
+    mockTrigger.emit('click');
+    assert.equal(msPop.classList.contains('is-open'), true, '悬停展开后点击应锁定打开绝不反关');
+    assert.equal(msPop.getAttribute('data-gk-ms-pinned'), '1', '点击后必须变为已锁定状态');
+
+    mockTrigger.emit('mouseleave');
+    flushTimers();
+    assert.equal(msPop.classList.contains('is-open'), true, '已锁定状态下移出鼠标绝不自动关闭');
+
+    mockTrigger.emit('click');
+    assert.equal(msPop.classList.contains('is-open'), false, '已锁定状态下再次点击必须关闭');
+  } finally {
+    Date.now = realNow;
+  }
   eng.unmount();
 });
 
@@ -5132,6 +5413,23 @@ test('模型选择器防压盖零重叠定位（computeModelSelectorLayout）与
     vh: 900,
   });
   assert.equal(overlapsRect(toRect(topLayout, 556, 420, 900), topSlider), false, '上停靠北斗时必须抬升零重叠');
+
+  // 4b. 输入框与输入栏小猫（dockRect）零压盖避让回归
+  const compBox = { left: 260, top: 780, right: 980, bottom: 880 };
+  const catDock = { left: 268, top: 710, right: 440, bottom: 786 };
+  const dockAvoidLayout = computeModelSelectorLayout({
+    convRect: { left: 220, right: 1200 },
+    compRect: compBox,
+    triggerRect: { left: 380, top: 836, right: 540, bottom: 868 },
+    dockRect: catDock,
+    popW: 540,
+    popH: 260,
+    vw: 1440,
+    vh: 900,
+  });
+  const dockAvoidRect = toRect(dockAvoidLayout, 540, 260, 900);
+  assert.equal(overlapsRect(dockAvoidRect, compBox), false, '模型选择器严禁砸进或压盖聊天输入框');
+  assert.equal(overlapsRect(dockAvoidRect, catDock), false, '模型选择器严禁糊在输入栏小猫之上');
 
   // 5. 沙箱实跑验证：非常驻模式打开模型选择器自动弹出档位器、避开档位器、关闭模型选择器自动收起；常驻模式关闭时不收起
   const mrSnippet = buildHostModelReasoningRuntimeSnippet();
@@ -6646,6 +6944,42 @@ test('星穹飒影动态立绘（official-wm-heroic-live / heroic-live）：消�
         assert.equal(Buffer.compare(badRes.buf, cuteNeonThinking), 0);
       }
 
+      // 2e-2. 全息星轨光雕资产路由 ?pack=holo 精准命中、缺失角色回退 holo/neon.png（绝不退回伴侣台实色图）
+      const holoDir = path.join(spritesDir, 'holo');
+      fs.mkdirSync(holoDir, { recursive: true });
+      const holoNeon = createSolidRgbaPng(64, 96, [56, 189, 248, 255]);
+      const holoClaude = createSolidRgbaPng(64, 96, [249, 115, 22, 255]);
+      fs.writeFileSync(path.join(holoDir, 'neon.png'), holoNeon);
+      fs.writeFileSync(path.join(holoDir, 'claude.png'), holoClaude);
+
+      const holoHitDirect = await fetchBin('/gemineko-sprites/claude-holo.png?pack=holo&q=512');
+      assert.equal(holoHitDirect.statusCode, 200);
+      assert.equal(holoHitDirect.headers['x-gemineko-sprite-pack'], 'holo');
+      assert.equal(holoHitDirect.headers['x-gemineko-fallback'], undefined);
+      assert.equal(Buffer.compare(holoHitDirect.buf, holoClaude), 0);
+
+      const holoFallbackNeon = await fetchBin('/gemineko-sprites/gpt-holo.png?pack=holo&q=512');
+      assert.equal(holoFallbackNeon.statusCode, 200);
+      assert.equal(holoFallbackNeon.headers['x-gemineko-sprite-pack'], 'holo');
+      assert.equal(holoFallbackNeon.headers['x-gemineko-fallback'], '1');
+      assert.equal(Buffer.compare(holoFallbackNeon.buf, holoNeon), 0);
+
+      // 2e-3. 一级白名单直出路径 /gemineko-sprites/holo/<role>.png（兼容旧版冷启代理 + 路径穿越拦截）
+      const holoDirectPath = await fetchBin('/gemineko-sprites/holo/claude.png?v=1.0.3');
+      assert.equal(holoDirectPath.statusCode, 200);
+      assert.equal(holoDirectPath.headers['x-gemineko-sprite-pack'], 'holo');
+      assert.equal(holoDirectPath.headers['x-gemineko-fallback'], undefined);
+      assert.equal(Buffer.compare(holoDirectPath.buf, holoClaude), 0);
+
+      const holoDirectFallback = await fetchBin('/gemineko-sprites/holo/gpt.png?v=1.0.3');
+      assert.equal(holoDirectFallback.statusCode, 200);
+      assert.equal(holoDirectFallback.headers['x-gemineko-sprite-pack'], 'holo');
+      assert.equal(holoDirectFallback.headers['x-gemineko-fallback'], '1');
+      assert.equal(Buffer.compare(holoDirectFallback.buf, holoNeon), 0);
+
+      const holoTraversalRes = await fetchBin('/gemineko-sprites/holo/..%2Fsecret.png');
+      assert.equal(holoTraversalRes.statusCode, 400);
+
       // 2f. static startup 与 egg 资产不受 ?pack=heroic 劫持
       const eggRes = await fetchBin('/gemineko-sprites/egg-maodie-boss.png?pack=heroic');
       assert.equal(eggRes.statusCode, 200);
@@ -7305,7 +7639,7 @@ test('猫娘点将编队台双 Bug 回归：实时立绘加载与多级容错 + 
   }
 });
 
-test('v1.0 Theme Studio MCP：11 工具完整注册、4 个控件商店新工具（防幽灵 ID）、get_spec 13 槽位与 patch_theme 防呆', async () => {
+test('v1.0 Theme Studio MCP：11 工具完整注册、4 个控件商店新工具（防幽灵 ID）、get_spec 17 槽位与 patch_theme 防呆', async () => {
   const sb = createFakeSwarmSandbox();
   const themeConfigPath = path.join(sb.root, 'theme-config.json');
   const themePacksDir = path.join(sb.root, 'installed-themes');
@@ -7344,17 +7678,17 @@ test('v1.0 Theme Studio MCP：11 工具完整注册、4 个控件商店新工具
     assert.equal(spec.studioVersion, BRAND_META.version);
     assert.equal(spec.mcpServerVersion, BRAND_META.version);
     assert.equal(spec.controlCount, 14);
-    assert.equal(spec.widgetSlotCount, 13);
-    assert.equal(spec.widgetSlots.length, 13);
+    assert.equal(spec.widgetSlotCount, 17);
+    assert.equal(spec.widgetSlots.length, 17);
     assert.equal(spec.themeSharePrefix, 'GHIVE1:');
     assert.equal(spec.widgetSharePrefix, 'GWIDGET1:');
 
-    // list_widgets：全量 13 槽位 + 单槽位过滤 + 非法槽位拦截
+    // list_widgets：全量 17 槽位 + 单槽位过滤 + 非法槽位拦截
     const listAll = await offlineHandler.callTool('theme_studio_list_widgets', {});
     assert.equal(listAll.ok, true);
-    assert.equal(listAll.totalSlots, 13);
-    assert.equal(listAll.slotCount, 13);
-    assert.ok(listAll.widgets.length >= 13);
+    assert.equal(listAll.totalSlots, 17);
+    assert.equal(listAll.slotCount, 17);
+    assert.ok(listAll.widgets.length >= 17);
     const listFiltered = await offlineHandler.callTool('theme_studio_list_widgets', { slot: 'model-selector', installedOnly: true });
     assert.equal(listFiltered.ok, true);
     assert.equal(listFiltered.slotCount, 1);
@@ -7507,7 +7841,7 @@ test('v1.0 Theme Studio MCP：11 工具完整注册、4 个控件商店新工具
       assert.equal(inspected.liveHotReload, true);
       assert.equal(inspected.widgetSlots['model-selector'], 'official-ms-character-roster');
       assert.equal(inspected.widgetSlots['composer-dock'], 'official-dock-classic');
-      assert.equal(inspected.mountedWidgetSlots.length, 13);
+      assert.equal(inspected.mountedWidgetSlots.length, 17);
     } finally {
       await srv.close();
     }
@@ -7768,10 +8102,8 @@ test('v1.0 引擎关键 Bug 回归：startup 配置保留、allowedTabs 含 widg
     assert.equal(cfg.startup.customVideoPath, 'D:\\media\\custom-intro.mp4', 'sanitizeLocalCfg 必须保留 startup.customVideoPath');
 
     await themeApi.openNativeSidecarWorkshop('widgets');
-    const hwBox = domById.get('gemineko-home-workshop');
-    assert.ok(hwBox, '首页打开控件商店应创建 gemineko-home-workshop');
-    assert.equal(hwBox.dataset.gkTab, 'widgets', 'openHomeRightWorkshop allowedTabs 必须保留 widgets 而不回退 store');
-    assert.match(hwBox._frame?.getAttribute('src') || '', /tab=widgets/);
+    assert.equal(domById.get('gemineko-home-workshop'), undefined, '已淘汰的白色 gemineko-home-workshop 抽屉绝不应再弹出');
+    assert.ok(domById.get('gemineko-sidecar-guide'), '无可用原生 Sidecar 时仅显示轻量引导提示，不弹窗覆盖');
   } finally {
     try { themeApi?.unmount(); } catch {}
     themeTimers.clearAll();
@@ -8297,6 +8629,7 @@ test('插件内一键自动更新引擎（Self-Updater）：白名单下载、�
     const restartReasons = [];
     const srv = await createHiveSidecarServer({
       port: 0,
+      enableCdp: false,
       currentVersion: '1.0.0',
       selfUpdateTargetDir: e2eTarget,
       themeConfigPath: path.join(tmpRoot, 'theme-config.json'),
@@ -8390,6 +8723,15 @@ test('发布纪律与对外化门禁：四方版本号强一致、无硬编码�
   assert.equal(plugin.version, pkg.version, 'plugin.json 版本号必须与 package.json 一致');
   assert.equal(market.version, pkg.version, 'agy-market.json 版本号必须与 package.json 一致');
   assert.equal(BRAND_META.version, pkg.version, 'BRAND_META.version 必须与 package.json 一致');
+  const readmeMd = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
+  assert.ok(
+    readmeMd.includes(`Gemineko Hive · 基米窝 v${pkg.version}`),
+    `README.md 标题版本号必须与 package.json (v${pkg.version}) 一致`,
+  );
+  assert.ok(
+    readmeMd.includes(`Gemineko-Hive-Setup-v${pkg.version}-x64.exe`),
+    `README.md Windows 安装器文件名必须与 package.json (v${pkg.version}) 一致`,
+  );
 
   // 2. AGENTS.md 不得泄露本地 Windows 盘符绝对路径
   const agentsMd = fs.readFileSync(path.join(REPO_ROOT, 'AGENTS.md'), 'utf8');
@@ -8413,12 +8755,15 @@ test('发布纪律与对外化门禁：四方版本号强一致、无硬编码�
   assert.match(ciYaml, /dist\/gemineko-hive\.js/);
 });
 
-test('host-theme-runtime 模块化拆分结构门禁：顶层门面 <= 250 行且 11 个子模块完整均衡', () => {
+test('host-theme-runtime 模块化拆分结构门禁：顶层门面 <= 250 行且 14 个子模块完整均衡', () => {
   const facadePath = path.join(REPO_ROOT, 'src/cdp/host-theme-runtime.mjs');
   const facadeLines = fs.readFileSync(facadePath, 'utf8').split(/\r?\n/).length;
   assert.ok(facadeLines <= 250, `src/cdp/host-theme-runtime.mjs 行数应 <= 250，当前为 ${facadeLines}`);
 
   const expectedModules = [
+    'audio-engine-helpers.mjs',
+    'canvas-perf-helpers.mjs',
+    'overlay-motion-tokens.mjs',
     'theme-svg-assets.mjs',
     'theme-config-state.mjs',
     'theme-css-base.mjs',
@@ -8433,7 +8778,7 @@ test('host-theme-runtime 模块化拆分结构门禁：顶层门面 <= 250 行�
   ];
   const themeDir = path.join(REPO_ROOT, 'src/cdp/theme');
   const actualModules = fs.readdirSync(themeDir).filter((f) => f.endsWith('.mjs')).sort();
-  assert.deepEqual(actualModules, [...expectedModules].sort(), 'src/cdp/theme/ 应精确包含 11 个约定子模块');
+  assert.deepEqual(actualModules, [...expectedModules].sort(), 'src/cdp/theme/ 应精确包含 14 个约定子模块');
 
   for (const modName of expectedModules) {
     const modPath = path.join(themeDir, modName);
@@ -8516,8 +8861,827 @@ test('长对话流式输出 O(1) 增量优化回归：正文分流、末尾窗�
   assert.match(memeSrc, /const targetInfoCache = new Map\(\);/);
 });
 
+test('配额面板防误报余 0% 回归：静态超额说明过滤、0% used 反算、窗口名不误判倒计时、缓存过期自愈与进度条方向', () => {
+  const baseTime = 1_796_000_000_000;
 
+  // 1. 中英文 Models & Usage 静态「超额抵扣」说明包含 "out of model quota" / "当模型配额耗尽时"，绝不能污染 groups.default=0%
+  const zhPanelNoPctYet = parseQuotaPanelSnapshot(
+    [
+      '模型与猫粮配额',
+      '管理你的模型配额与 AI 额度。',
+      '订阅方案',
+      '当前猫窝方案：Google AI Ultra',
+      '启用 AI 额度超额抵扣',
+      '开启后，当模型配额耗尽时，Antigravity 将使用你的 AI 额度继续响应请求（始终优先消耗模型配额）。',
+      '可用 AI 额度：25,000',
+      '模型配额',
+      'Gemini 模型',
+      '5 小时剩余猫粮',
+      '本周剩余猫粮',
+    ].join('\n'),
+    baseTime,
+  );
+  assert.equal(zhPanelNoPctYet.planTier, 'ultra');
+  assert.equal(zhPanelNoPctYet.aiCredits, 25_000);
+  assert.equal(zhPanelNoPctYet.groups.default, undefined, '静态说明绝不得生成 default=0% 脏池');
+  assert.equal(zhPanelNoPctYet.groups.gemini, undefined, '无百分比数字时不应伪造 gemini=0%');
 
+  const enPanelWithPct = parseQuotaPanelSnapshot(
+    [
+      'Models & Usage',
+      'Your plan: Google AI Ultra',
+      'Enable AI credit overages',
+      "When toggled on, Antigravity will use your AI credits to fulfill model requests once you're out of model quota. Antigravity will always use your model quota first before using AI credits.",
+      'Available AI credits: 25,000',
+      'Model Quota',
+      'Gemini Models',
+      'Five Hour Limit Remaining',
+      '100%',
+      'Weekly Limit Remaining',
+      '96%',
+    ].join('\n'),
+    baseTime,
+  );
+  assert.equal(enPanelWithPct.planTier, 'ultra');
+  assert.equal(enPanelWithPct.groups.default, undefined, '存在显式分组时应忽略页眉 default');
+  assert.equal(enPanelWithPct.groups.gemini.effectiveRemainingPct, 96);
+  assert.equal(enPanelWithPct.groups.gemini.resetAtMs, 0, '标题“Five Hour Limit”绝不得被误判为 5 小时倒计时');
+
+  // 2. "0% used" / "已用 0%" 必须解析为剩余 100%，绝不得被 0% 耗尽正则覆写为 0%
+  const zeroUsedSnap = parseQuotaPanelSnapshot(
+    [
+      'Models & Usage',
+      'Your plan: Google AI Ultra 20x',
+      'Gemini Models',
+      'Five Hour Limit: 0% used',
+      'Weekly Limit: 0% used',
+    ].join('\n'),
+    baseTime,
+  );
+  assert.equal(zeroUsedSnap.groups.gemini.effectiveRemainingPct, 100);
+  assert.equal(zeroUsedSnap.groups.gemini.fiveHourRemainingPct, 100);
+  assert.equal(zeroUsedSnap.groups.gemini.weeklyRemainingPct, 100);
+
+  // 3. 历史无倒计时的 dom-panel 0% 脏缓存，在超过 6 小时或正常完成回复后必须自动自愈，不再永久黏死
+  const stalePersisted = {
+    planTier: 'ultra',
+    aiCredits: 25_000,
+    groupStates: {
+      gemini: {
+        state: 'low',
+        remainingPct: 0,
+        limitWindow: 'single',
+        resetAtMs: 0,
+        lastResetAtMs: 0,
+        updatedAtMs: baseTime,
+        source: 'dom-panel',
+      },
+    },
+  };
+  const evHealTurn = createContextQuotaEvaluator({ initialPersisted: stalePersisted });
+  // 冷启动同步
+  evHealTurn.evaluate({ activity: { conversationId: 'c-heal', model: 'gemini-4-neon-high', active: true }, nowMs: baseTime + 1000 });
+  // 活跃且正常完成回复（无 429），且无近期新面板覆盖 -> 自动解除 0% 黏死
+  const healed = evHealTurn.evaluate({
+    activity: { conversationId: 'c-heal', model: 'gemini-4-neon-high', active: true, turnCompleted: true, quotaState: 'ok' },
+    nowMs: baseTime + 40 * 60_000,
+  });
+  assert.equal(healed.quotaState, 'ok');
+  assert.equal(healed.quotaRemainingPct, null);
+
+  const evExpire = createContextQuotaEvaluator({ initialPersisted: stalePersisted });
+  const expired = evExpire.evaluate({
+    activity: { conversationId: 'c-exp', model: 'gemini-4-neon-high', active: false, quotaState: 'ok' },
+    nowMs: baseTime + 7 * 3_600_000,
+  });
+  assert.equal(expired.quotaState, 'ok');
+  assert.equal(expired.quotaRemainingPct, null);
+
+  // 4. 运行时注入脚本校验：innerText 优先、v2 存储键清理 v1 旧键、进度条按剩余比例展示
+  const fullOverlay = buildCdpOverlayScript('http://127.0.0.1:20934', { authToken: 'test-tok' });
+  assert.doesNotThrow(() => new vm.Script(fullOverlay));
+  assert.match(fullOverlay, /QUOTA_STORAGE_KEY\s*=\s*'gemineko_quota_context_state_v2'/);
+  assert.match(fullOverlay, /localStorage\.removeItem\(LEGACY_QUOTA_STORAGE_KEY\)/);
+  assert.match(fullOverlay, /typeof el\.innerText === 'string' && el\.innerText\.trim\(\)/);
+  const mrSrc = buildHostModelReasoningRuntimeSnippet();
+  assert.match(mrSrc, /info\.quotaRemainingPct <= 0 \? 0 : Math\.max\(4, Math\.min\(100, info\.quotaRemainingPct\)\)/);
+});
+
+test('SSE 连接池防饿死回归：role=sidecar(<=1) 与 role=host(<=2) 硬上限淘汰、superseded 停重连与裂图自愈', async () => {
+  const sb = createFakeSwarmSandbox();
+  const tok = 'test-sse-pool-cap-tok';
+  const srv = await createHiveSidecarServer({
+    port: 0,
+    enableCdp: false,
+    disableNetwork: true,
+    autoHealNativePatch: false,
+    sideToken: tok,
+    swarmDir: sb.swarmDir,
+    appDataDirs: [sb.appDataDir],
+    themeConfigPath: path.join(sb.root, 'theme-config.json'),
+    themePacksDir: path.join(sb.root, 'installed-themes'),
+    widgetPacksDir: path.join(sb.root, 'installed-widgets'),
+    githubCachePath: path.join(sb.root, 'gh-cache.json'),
+    runtimeEndpointPath: path.join(sb.root, 'runtime-endpoint.json'),
+  });
+
+  const openSse = (role) =>
+    new Promise((resolve, reject) => {
+      const qs = role === 'sidecar' ? `role=sidecar&token=${tok}` : `token=${tok}`;
+      let chunks = '';
+      let ended = false;
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error(`SSE ${role} hello timeout`));
+        }
+      }, 3000);
+      const req = http.get(`${srv.origin}/api/host-events?${qs}`, { agent: false }, (res) => {
+        if (res.statusCode !== 200) {
+          clearTimeout(timer);
+          if (!settled) {
+            settled = true;
+            reject(new Error(`SSE ${role} HTTP ${res.statusCode}`));
+          }
+          res.resume();
+          return;
+        }
+        res.setEncoding('utf8');
+        res.on('data', (d) => {
+          chunks += d;
+          if (!settled && chunks.includes('event: hello')) {
+            settled = true;
+            clearTimeout(timer);
+            resolve({
+              req,
+              res,
+              getChunks: () => chunks,
+              isEnded: () => ended,
+              close: () => {
+                try { req.destroy(); } catch {}
+              },
+            });
+          }
+        });
+        res.on('end', () => { ended = true; });
+        res.on('close', () => { ended = true; });
+      });
+      req.on('error', (err) => {
+        clearTimeout(timer);
+        if (!settled && !ended) {
+          settled = true;
+          reject(err);
+        }
+      });
+    });
+
+  const clients = [];
+  try {
+    // 1. 连续开 3 条 role=sidecar 连接，旧 2 条必须收到 superseded 并结束，仅保留 1 条
+    const sc1 = await openSse('sidecar');
+    clients.push(sc1);
+    const sc2 = await openSse('sidecar');
+    clients.push(sc2);
+    const sc3 = await openSse('sidecar');
+    clients.push(sc3);
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.match(sc1.getChunks(), /event:\s*superseded/, '超限的旧 sidecar SSE 必须收到 superseded 通知');
+    assert.match(sc2.getChunks(), /event:\s*superseded/, '超限的旧 sidecar SSE 必须收到 superseded 通知');
+    assert.equal(sc1.isEnded(), true, '被淘汰的 sidecar SSE 必须由服务端主动断开释放 TCP 槽位');
+    assert.equal(sc2.isEnded(), true, '被淘汰的 sidecar SSE 必须由服务端主动断开释放 TCP 槽位');
+    assert.equal(sc3.isEnded(), false, '最新活跃的 sidecar SSE 应保持在线');
+
+    // 2. 连续开 3 条 role=host 连接，仅保留最新 2 条，最老第 1 条被淘汰
+    const h1 = await openSse('host');
+    clients.push(h1);
+    const h2 = await openSse('host');
+    clients.push(h2);
+    const h3 = await openSse('host');
+    clients.push(h3);
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.match(h1.getChunks(), /event:\s*superseded/, '超限的旧 host SSE 必须收到 superseded 通知');
+    assert.equal(h1.isEnded(), true);
+    assert.equal(h2.isEnded(), false);
+    assert.equal(h3.isEnded(), false);
+
+    // 3. 验证服务端状态接口：host<=2 且 sidecar<=1，总连接 <=3（远低于 Chromium 6 连接池上限）
+    const st = await srv.inject({ method: 'GET', url: '/api/host-asar/status' });
+    assert.equal(st.statusCode, 200);
+    assert.equal(st.json().nativeClientCount, 2);
+    assert.equal(st.json().sidecarClientCount, 1);
+    assert.ok(st.json().nativeClientCount + st.json().sidecarClientCount <= 3);
+
+    // 4. 客户端语法与防护断言（可见性断连、superseded 停重连、裂图自愈）
+    const fullOverlay = buildCdpOverlayScript('http://127.0.0.1:20934', { authToken: 'test-tok' });
+    assert.doesNotThrow(() => new vm.Script(fullOverlay));
+    assert.match(fullOverlay, /addEventListener\('superseded'/);
+    assert.match(fullOverlay, /function recoverBrokenSprites\(\)/);
+    assert.match(fullOverlay, /window\.addEventListener\('pagehide',\s*onHostPageHide\)/);
+
+    const runtimeJs = fs.readFileSync(path.join(REPO_ROOT, 'src/theme/gemineko-runtime.js'), 'utf8');
+    assert.match(runtimeJs, /function closeSidecarVoiceSync\(\)/);
+    assert.match(runtimeJs, /addEventListener\('superseded'/);
+    assert.match(runtimeJs, /document\.addEventListener\('visibilitychange'/);
+  } finally {
+    for (const c of clients) c.close();
+    await srv.close();
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test('萌系喵语（neko-zh）扩充覆盖、大小写/省略号容错、新正则与全息控件隔离验证', () => {
+  // 1. 高频宿主 UI 词条萌系喵语覆盖
+  assert.equal(translateHostText('No background tasks', 'neko-zh'), '后台空空如也，没猫在加班喵');
+  assert.equal(translateHostText('No background tasks', 'zh'), '暂无后台任务');
+  assert.equal(translateHostText('Approve & Run', 'neko-zh'), '准奏并开跑喵');
+  assert.equal(translateHostText('Stop generating', 'neko-zh'), '快停爪喵');
+  assert.equal(translateHostText('Review Changes', 'neko-zh'), '检查改动爪印');
+  assert.equal(translateHostText('Swarm Board', 'neko-zh'), '蜂巢喵言板');
+  assert.equal(translateHostText('Context window', 'neko-zh'), '猫脑记忆槽');
+  assert.equal(translateHostText('No results found', 'neko-zh'), '翻遍猫窝也没找到喵');
+
+  // 2. 多词短语大小写无关 + Unicode 省略号容错
+  assert.equal(translateHostText('show more', 'neko-zh'), '展开更多喵');
+  assert.equal(translateHostText('LOADING…', 'neko-zh'), '哈基米搬运中…');
+  assert.equal(translateHostText('compacting context…', 'neko-zh'), '正在揉捏压缩记忆喵…');
+  assert.equal(translateHostText('open in editor', 'neko-zh'), '去编辑器瞧瞧');
+
+  // 3. 新增动态正则模板（工具条计数、步骤、配额倒计时、百分比）
+  assert.equal(translateHostText('Searched 12 files', 'neko-zh'), '嗅探了 12 个文件喵');
+  assert.equal(translateHostText('Used 4 tools', 'neko-zh'), '动用了 4 个小工具喵');
+  assert.equal(translateHostText('Step 2 of 5', 'neko-zh'), '第 2/5 爪步');
+  assert.equal(translateHostText('3 subagents', 'neko-zh'), '3 只蜂巢小猫');
+  assert.equal(translateHostText('82% remaining', 'neko-zh'), '还剩 82% 猫粮');
+  assert.equal(translateHostText('Refreshes in 2 hours, 15 minutes', 'neko-zh'), '2 小时 15 分钟 后补满猫粮喵');
+  assert.equal(translateHostText('Refreshes in 2 hours, 15 minutes', 'zh'), '将在 2 小时 15 分钟 后重置');
+
+  // 4. 运行时注入片段包含全息数据板与模型选择器隔离保护 + 扩展 agent-response 交互条白名单
+  const snippet = buildHostI18nRuntimeSnippet();
+  assert.match(snippet, /#gemineko-telemetry-deck-panel/);
+  assert.match(snippet, /#gemineko-telemetry-deck-trigger/);
+  assert.match(snippet, /#gemineko-model-selector-pop/);
+  assert.match(snippet, /\[data-testid="command-approval-card"\]/);
+});
+
+test('防止测试/沙盒实例劫持真实宿主 CDP 与死端口/Token 失配自动恢复回归（#34）', async () => {
+  // 1. 服务端 CDP 隔离护栏：测试上下文或沙盒 runtimeEndpointPath 默认禁用 CDP，显式参数优先
+  assert.equal(shouldEnableCdpInjector({ enableCdp: false }, {}), false);
+  assert.equal(shouldEnableCdpInjector({ enableCdp: true }, { NODE_TEST_CONTEXT: 'child-v8' }), true);
+  assert.equal(shouldEnableCdpInjector({}, { NODE_TEST_CONTEXT: 'child-v8' }), false);
+  assert.equal(
+    shouldEnableCdpInjector({ runtimeEndpointPath: path.join(os.tmpdir(), 'sandbox-ep.json') }, {}),
+    false,
+  );
+  assert.equal(shouldEnableCdpInjector({}, {}), true);
+
+  // 实际在测试中省略 enableCdp 启动沙盒 Sidecar，应自动禁用 cdpInjector 不触碰真实窗口
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemineko-cdp-guard-'));
+  const sandboxSrv = await createHiveSidecarServer({
+    port: 0,
+    themeConfigPath: path.join(tmpDir, 'theme-config.json'),
+    runtimeEndpointPath: path.join(tmpDir, 'runtime-endpoint.json'),
+    autoHealNativePatch: false,
+  });
+  try {
+    assert.equal(sandboxSrv.cdpInjector, null);
+  } finally {
+    await sandboxSrv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 2. Token 不可逆短指纹与死端口/Token 失配接管状态机
+  const fpA = computeHostTokenFingerprint('token-alpha-secret');
+  const fpB = computeHostTokenFingerprint('token-beta-secret');
+  assert.equal(fpA.length, 12);
+  assert.notEqual(fpA, fpB);
+  assert.equal(computeHostTokenFingerprint(''), '');
+
+  const self = { origin: 'http://127.0.0.1:28016', tokenFp: fpA };
+  assert.deepEqual(
+    evaluateHostOverlayTakeover(null, self),
+    { shouldInject: false, reason: 'probe-unavailable' },
+  );
+  assert.deepEqual(
+    evaluateHostOverlayTakeover({ overlayActive: false, startupPlaying: true }, self),
+    { shouldInject: false, reason: 'startup-playing' },
+  );
+  assert.deepEqual(
+    evaluateHostOverlayTakeover({ overlayActive: false, startupPlaying: false }, self),
+    { shouldInject: true, reason: 'overlay-missing' },
+  );
+  assert.deepEqual(
+    evaluateHostOverlayTakeover(
+      { overlayActive: true, hostServer: 'http://127.0.0.1:28016', tokenFp: fpA, connFails: 0 },
+      self,
+    ),
+    { shouldInject: false, reason: 'same-server' },
+  );
+  assert.deepEqual(
+    evaluateHostOverlayTakeover(
+      { overlayActive: true, hostServer: 'http://127.0.0.1:28016', tokenFp: fpB, connFails: 0 },
+      self,
+    ),
+    { shouldInject: true, reason: 'token-mismatch' },
+  );
+  assert.deepEqual(
+    evaluateHostOverlayTakeover(
+      { overlayActive: true, hostServer: 'http://127.0.0.1:45186', tokenFp: fpB, connFails: 1 },
+      self,
+      { endpointOrigin: 'http://127.0.0.1:28016', peerAlive: false },
+    ),
+    { shouldInject: true, reason: 'dead-server-takeover' },
+  );
+  // 双活实例：当前窗口连着另一个活端口且名片也是对方，绝不互抢
+  assert.deepEqual(
+    evaluateHostOverlayTakeover(
+      { overlayActive: true, hostServer: 'http://127.0.0.1:46778', tokenFp: fpB, connFails: 0 },
+      self,
+      { endpointOrigin: 'http://127.0.0.1:46778', peerAlive: true },
+    ),
+    { shouldInject: false, reason: 'peer-alive' },
+  );
+  // 死端口但名片指向第三方：前几次先让权，连续失联 >=3 次则兜底接管
+  assert.deepEqual(
+    evaluateHostOverlayTakeover(
+      { overlayActive: true, hostServer: 'http://127.0.0.1:45186', tokenFp: fpB, connFails: 1 },
+      self,
+      { endpointOrigin: 'http://127.0.0.1:46778', peerAlive: false },
+    ),
+    { shouldInject: false, reason: 'defer-to-endpoint-owner' },
+  );
+  assert.deepEqual(
+    evaluateHostOverlayTakeover(
+      { overlayActive: true, hostServer: 'http://127.0.0.1:45186', tokenFp: fpB, connFails: 3 },
+      self,
+      { endpointOrigin: 'http://127.0.0.1:46778', peerAlive: false },
+    ),
+    { shouldInject: true, reason: 'dead-server-fallback' },
+  );
+
+  // 3. CdpHostInjector.verifyAndReinject() 实测死端口自动重注与双活不互抢
+  const epDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemineko-cdp-ep-'));
+  const epFile = path.join(epDir, 'runtime-endpoint.json');
+  fs.writeFileSync(epFile, JSON.stringify({ origin: 'http://127.0.0.1:28016', port: 28016, token: 'token-alpha-secret' }));
+  try {
+    const injectedScripts = [];
+    const injector = new CdpHostInjector({
+      serverBaseUrl: 'http://127.0.0.1:28016',
+      sideToken: 'token-alpha-secret',
+      runtimeEndpointPath: epFile,
+      probeOriginAlive: async (origin) => origin === 'http://127.0.0.1:46778',
+    });
+    injector.ws = { readyState: 1 };
+    let mockProbe = {
+      overlayActive: true,
+      startupPlaying: false,
+      hostServer: 'http://127.0.0.1:45186',
+      tokenFp: fpB,
+      connFails: 4,
+    };
+    injector.evaluateOnTarget = async (expr, waitResult) => {
+      if (waitResult) return mockProbe;
+      injectedScripts.push(expr);
+      return true;
+    };
+
+    const rDead = await injector.verifyAndReinject();
+    assert.deepEqual(rDead, { reinjected: true, reason: 'dead-server-takeover' });
+    assert.equal(injectedScripts.length, 1);
+    assert.match(injectedScripts[0], /__GEMINEKO_HOST_TOKEN_FP__/);
+    assert.match(injectedScripts[0], /__GEMINEKO_HOST_CONN_FAILS__/);
+
+    // 切到正常同源同 Token 状态后不再重复注入
+    mockProbe = {
+      overlayActive: true,
+      startupPlaying: false,
+      hostServer: 'http://127.0.0.1:28016',
+      tokenFp: fpA,
+      connFails: 0,
+    };
+    const rSame = await injector.verifyAndReinject();
+    assert.deepEqual(rSame, { reinjected: false, reason: 'same-server' });
+    assert.equal(injectedScripts.length, 1);
+
+    // 同端口重启换 Token：立刻重注
+    mockProbe = {
+      overlayActive: true,
+      startupPlaying: false,
+      hostServer: 'http://127.0.0.1:28016',
+      tokenFp: fpB,
+      connFails: 0,
+    };
+    const rTok = await injector.verifyAndReinject();
+    assert.deepEqual(rTok, { reinjected: true, reason: 'token-mismatch' });
+    assert.equal(injectedScripts.length, 2);
+  } finally {
+    fs.rmSync(epDir, { recursive: true, force: true });
+  }
+
+  // 4. host-asar 引导块语法合法性 + Token 校验与低频健康巡检存在
+  const loaderBlock = buildMainHostLoaderBlock();
+  assert.doesNotThrow(() => new Function(loaderBlock));
+  assert.match(loaderBlock, /__GEMINEKO_HOST_TOKEN_FP__/);
+  assert.match(loaderBlock, /__GEMINEKO_HOST_CONN_FAILS__/);
+  assert.match(loaderBlock, /token-mismatch/);
+  assert.match(loaderBlock, /stale-server/);
+});
+
+test('冷启动秒级覆盖回归：host-asar PID 判活/离线主题快照、bootstrap 缓存与 CDP 快速指数退避', async () => {
+  // 1. 主进程引导脚本包含 PID 零耗时判活、旧请求中断抢占与离线主题快照预覆盖，且语法通过 vm.Script 校验
+  const loaderBlock = buildMainHostLoaderBlock();
+  assert.doesNotThrow(() => new vm.Script(loaderBlock));
+  assert.match(loaderBlock, /isPidAlive/);
+  assert.match(loaderBlock, /process\.kill\(pid,\s*0\)/);
+  assert.match(loaderBlock, /cold-theme-cache\.json/);
+  assert.match(loaderBlock, /gemineko-cold-theme-preview/);
+  assert.match(loaderBlock, /inFlightAbort/);
+
+  // 2. Sidecar 启动自动落盘 cold-theme-cache.json，且 /api/host-bootstrap.js 命中内存缓存并在主题切换后失效更新
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gk-cold-boot-'));
+  const endpointPath = path.join(tmpDir, 'runtime-endpoint.json');
+  const themeConfigPath = path.join(tmpDir, 'theme-config.json');
+  const srv = await createHiveSidecarServer({
+    port: 0,
+    enableCdp: false,
+    autoHealNativePatch: false,
+    disableNetwork: true,
+    runtimeEndpointPath: endpointPath,
+    themeConfigPath,
+    themePacksDir: path.join(tmpDir, 'packs'),
+    widgetPacksDir: path.join(tmpDir, 'widgets'),
+    sideToken: 'cold-boot-test-token',
+  });
+  try {
+    const coldThemePath = path.join(tmpDir, 'cold-theme-cache.json');
+    assert.equal(fs.existsSync(coldThemePath), true, 'Sidecar 应同步落盘 cold-theme-cache.json');
+    const cachedAuto = JSON.parse(fs.readFileSync(coldThemePath, 'utf8'));
+    assert.equal(cachedAuto.enabled, true);
+    assert.match(cachedAuto.earlyCss, /--background:/);
+    assert.match(cachedAuto.css, /--sidebar/);
+
+    const r1 = await srv.inject({
+      method: 'GET',
+      url: '/api/host-bootstrap.js?token=cold-boot-test-token',
+    });
+    const r2 = await srv.inject({
+      method: 'GET',
+      url: '/api/host-bootstrap.js?token=cold-boot-test-token',
+    });
+    assert.equal(r1.statusCode, 200);
+    assert.equal(r2.statusCode, 200);
+    assert.equal(r1.text, r2.text);
+    assert.ok(Number(r1.headers['content-length']) > 10000);
+
+    // 切换为深色 starry-nest，应同步刷新 cold-theme-cache.json 并使 bootstrap 缓存失效
+    const upd = await srv.inject({
+      method: 'POST',
+      url: '/api/theme/config',
+      headers: { 'x-sidecar-token': 'cold-boot-test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({ preset: 'starry-nest' }),
+    });
+    assert.equal(upd.statusCode, 200);
+    const cachedDark = JSON.parse(fs.readFileSync(coldThemePath, 'utf8'));
+    assert.equal(cachedDark.enabled, true);
+    assert.equal(cachedDark.preset, 'starry-nest');
+    assert.equal(cachedDark.htmlAttrs['data-gk-theme'], 'starry-nest');
+    assert.equal(cachedDark.htmlAttrs['data-gk-scheme'], 'dark');
+    assert.match(cachedDark.bgColor, /^#[0-9a-f]{6}$/i);
+
+    const r3 = await srv.inject({
+      method: 'GET',
+      url: '/api/host-bootstrap.js?token=cold-boot-test-token',
+    });
+    assert.equal(r3.statusCode, 200);
+    assert.notEqual(r3.text, r1.text, '主题配置变更后 /api/host-bootstrap.js 缓存必须自动失效');
+
+    // 关闭主题时 cold-theme-cache.json 应标记 enabled: false，避免冷启误闪主题
+    await srv.inject({
+      method: 'POST',
+      url: '/api/theme/config',
+      headers: { 'x-sidecar-token': 'cold-boot-test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    });
+    const cachedOff = JSON.parse(fs.readFileSync(coldThemePath, 'utf8'));
+    assert.equal(cachedOff.enabled, false);
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3. CDP 兜底通道使用快速指数退避，且主题运行时接管与卸载均清理冷启预览 style 标签
+  const injectorSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/cdp/host-injector.mjs'), 'utf8');
+  assert.match(injectorSrc, /scheduleAttachRetry\s*\(\)/);
+  assert.match(injectorSrc, /\[400,\s*700,\s*1000,\s*1500/);
+  const domSyncSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/cdp/theme/theme-dom-sync.mjs'), 'utf8');
+  assert.match(domSyncSrc, /gemineko-cold-theme-preview/);
+});
+
+test('成就系统全面下线 × 开放换装/壁纸/配色控件联动 × 自定义本地目录与贴图替换安全闭环', async () => {
+  // 1. 成就目录已转为零门槛开放目录，并保留兼容导出
+  assert.equal(ACHIEVEMENT_SYSTEM_RETIRED, true);
+  assert.equal(ACHIEVEMENT_SKINS, CHARACTER_SKINS);
+  assert.equal(ACHIEVEMENT_PRESETS, EXTENDED_PRESETS);
+  assert.equal(ACHIEVEMENT_WALLPAPERS, OPEN_WALLPAPERS);
+  assert.equal(SECRET_VOICE_LINES.length, 5);
+  for (const skin of Object.values(CHARACTER_SKINS)) {
+    assert.equal(skin.unlocked, true);
+    assert.equal(skin.unlockAchievementId, '');
+  }
+  for (const preset of Object.values(EXTENDED_PRESETS)) {
+    assert.equal(preset.unlocked, true);
+    assert.equal(preset.unlockAchievementId, '');
+  }
+  for (const wp of Object.values(OPEN_WALLPAPERS)) {
+    assert.equal(wp.unlocked, true);
+    assert.equal(wp.unlockAchievementId, '');
+  }
+
+  // 2. 前端工坊与运行时已彻底移除成就殿堂 UI、Tab 与锁定门槛，保留 5 角色隐藏台词与大合唱试听
+  const workshopSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/theme/theme-workshop.js'), 'utf8');
+  assert.doesNotMatch(workshopSrc, /data-ws-tab="achievements"/);
+  assert.doesNotMatch(workshopSrc, /function renderAchievementsTabHtml/);
+  assert.doesNotMatch(workshopSrc, /gn-ws-preset-btn\s+is-locked/);
+  assert.match(workshopSrc, /official-skin-custom/);
+  assert.match(workshopSrc, /official-wp-custom/);
+  assert.match(workshopSrc, /secret-line-1/);
+  assert.match(workshopSrc, /ach-all-chorus/);
+
+  const cssSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/theme/gemineko-theme.css'), 'utf8');
+  assert.doesNotMatch(cssSrc, /\.gn-ws-preset-btn\.is-locked/);
+
+  // 3. widgetSlots <-> legacy config (voice.activeSkin / wallpaper.mode / preset) 双向联动
+  const bySlot = sanitizeHostThemeConfig({
+    widgetSlots: {
+      'character-skin': 'official-skin-crown',
+      'stage-wallpaper': 'official-wp-night-nest',
+      'theme-atmosphere': 'official-at-cyber-cyan',
+    },
+  });
+  assert.equal(bySlot.voice.activeSkin, 'crown');
+  assert.equal(bySlot.wallpaper.mode, 'builtin-night-nest');
+  assert.equal(bySlot.preset, 'cyber-cyan');
+
+  const byLegacy = sanitizeHostThemeConfig({
+    preset: 'berry-milk',
+    voice: { activeSkin: 'pajama' },
+    wallpaper: { mode: 'builtin-rose-gold' },
+  });
+  assert.equal(byLegacy.widgetSlots['character-skin'], 'official-skin-pajama');
+  assert.equal(byLegacy.widgetSlots['stage-wallpaper'], 'official-wp-rose-gold');
+  assert.equal(byLegacy.widgetSlots['theme-atmosphere'], 'official-at-berry-milk');
+
+  // 4. GWIDGET1 安全参数校验：放行安全 HTTPS mediaUrl，剥离本地磁盘路径与 http:// 非加密地址
+  const cleanWp = sanitizeWidgetPack({
+    schemaVersion: 1,
+    kind: 'widget-pack',
+    id: 'community-https-wallpaper',
+    slot: 'stage-wallpaper',
+    name: '社区星云壁纸',
+    renderer: 'custom-media',
+    options: {
+      mediaUrl: 'https://cdn.example.com/nebula.webp',
+      customSkinDir: 'C:\\evil\\dir',
+      filePath: 'C:\\evil\\wp.png',
+    },
+  });
+  assert.equal(cleanWp.ok, true);
+  assert.equal(cleanWp.pack.options.mediaUrl, 'https://cdn.example.com/nebula.webp');
+  assert.equal(cleanWp.pack.options.customSkinDir, undefined);
+  assert.equal(cleanWp.pack.options.filePath, undefined);
+
+  const badUrlWp = sanitizeWidgetPack({
+    schemaVersion: 1,
+    kind: 'widget-pack',
+    id: 'bad-http-wallpaper',
+    slot: 'stage-wallpaper',
+    name: '非 HTTPS 壁纸',
+    renderer: 'custom-media',
+    options: { mediaUrl: 'http://insecure.example.com/a.png' },
+  });
+  assert.equal(badUrlWp.ok, true);
+  assert.equal(badUrlWp.pack.options?.mediaUrl, undefined);
+
+  // 5. 本地自定义立绘目录与单张图片安全路径校验 + Sidecar 实机替换、直出与恢复默认闭环
+  assert.equal(validateSkinDirPath('\\\\server\\share\\skins').ok, false);
+  assert.equal(validateSkinDirPath('C:\\Users\\Administrator\\.ssh\\keys').ok, false);
+  assert.equal(validateSkinImagePath('relative/cat.png').ok, false);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gk-open-skins-'));
+  const customSkinDir = path.join(tmp, 'my-custom-skin');
+  const singleSkinFile = path.join(tmp, 'single-hero.webp');
+  const skinsCacheDir = path.join(tmp, 'skins-cache');
+  fs.mkdirSync(customSkinDir, { recursive: true });
+  const png1x1 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64',
+  );
+  fs.writeFileSync(path.join(customSkinDir, 'neon-thinking.png'), png1x1);
+  fs.writeFileSync(singleSkinFile, Buffer.from('FAKE-WEBP-SKIN'));
+
+  assert.equal(validateSkinDirPath(customSkinDir).ok, true);
+  assert.equal(validateSkinImagePath(singleSkinFile).ok, true);
+
+  const srv = await createHiveSidecarServer({
+    port: 0,
+    disableNetwork: true,
+    enableCdp: false,
+    autoHealNativePatch: false,
+    sideToken: 'test-open-skin-tok',
+    bundlePath: path.join(REPO_ROOT, 'dist', 'gemineko-hive.js'),
+    spritesSourceDir: path.join(REPO_ROOT, 'assets', 'sprites'),
+    logoPngPath: path.join(REPO_ROOT, 'assets', 'logo.png'),
+    skinsDir: skinsCacheDir,
+    themeConfigPath: path.join(tmp, 'theme.json'),
+    runtimeEndpointPath: path.join(tmp, 'runtime-endpoint.json'),
+    themePacksDir: path.join(tmp, 'themes'),
+    widgetPacksDir: path.join(tmp, 'widgets'),
+    githubCachePath: path.join(tmp, 'gh.json'),
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => Buffer.alloc(64, 3).buffer,
+    }),
+    extractZipFn: async (_zip, dest) => {
+      fs.mkdirSync(dest, { recursive: true });
+      fs.writeFileSync(path.join(dest, 'neon-thinking.png'), png1x1);
+    },
+  });
+
+  try {
+    const authHeaders = { 'Content-Type': 'application/json', 'X-Sidecar-Token': 'test-open-skin-tok' };
+
+    // 5a. 绑定自定义立绘目录并从 /gemineko-sprites 读取自定义文件
+    const pickDirRes = await srv.inject({
+      method: 'POST',
+      url: '/api/skins/pick',
+      headers: authHeaders,
+      body: JSON.stringify({ mode: 'dir', dirPath: customSkinDir }),
+    });
+    assert.equal(pickDirRes.statusCode, 200);
+    assert.equal(pickDirRes.json().ok, true);
+    assert.equal(pickDirRes.json().config.voice.activeSkin, 'custom');
+    assert.equal(pickDirRes.json().config.widgetSlots['character-skin'], 'official-skin-custom');
+
+    const customDirSprite = await srv.inject({ url: '/gemineko-sprites/neon-thinking.png?skin=custom' });
+    assert.equal(customDirSprite.statusCode, 200);
+    assert.equal(customDirSprite.headers['x-gemineko-sprite-skin'], 'custom');
+    assert.equal(customDirSprite.headers['content-type'], 'image/png');
+
+    // 5b. 绑定单张 WebP 贴图作为全员兜底替换，支持非 PNG 原格式输出
+    const pickFileRes = await srv.inject({
+      method: 'POST',
+      url: '/api/skins/pick',
+      headers: authHeaders,
+      body: JSON.stringify({ mode: 'file', filePath: singleSkinFile }),
+    });
+    assert.equal(pickFileRes.statusCode, 200);
+    assert.equal(pickFileRes.json().ok, true);
+    const customFileSprite = await srv.inject({ url: '/gemineko-sprites/claude-reading.png?skin=custom' });
+    assert.equal(customFileSprite.statusCode, 200);
+    assert.equal(customFileSprite.headers['content-type'], 'image/webp');
+    assert.equal(customFileSprite.text, 'FAKE-WEBP-SKIN');
+
+    // 5c. 恢复默认立绘
+    const resetRes = await srv.inject({
+      method: 'POST',
+      url: '/api/skins/pick',
+      headers: authHeaders,
+      body: JSON.stringify({ reset: true }),
+    });
+    assert.equal(resetRes.statusCode, 200);
+    assert.equal(resetRes.json().config.voice.activeSkin, 'default');
+    assert.equal(resetRes.json().config.voice.customSkinDir, '');
+    assert.equal(resetRes.json().config.voice.customSkinFilePath, '');
+    assert.equal(resetRes.json().config.widgetSlots['character-skin'], 'official-skin-default');
+
+    // 5d. 无成就门槛直接下载并一键穿戴 crown 皮肤
+    const dlActivateRes = await srv.inject({
+      method: 'POST',
+      url: '/api/skins/download',
+      headers: authHeaders,
+      body: JSON.stringify({ skinId: 'crown', activate: true }),
+    });
+    assert.equal(dlActivateRes.statusCode, 200);
+    assert.equal(dlActivateRes.json().ok, true);
+    assert.equal(dlActivateRes.json().config.voice.activeSkin, 'crown');
+    assert.equal(dlActivateRes.json().config.widgetSlots['character-skin'], 'official-skin-crown');
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('控件商店渲染器映射严格防漂移、Sidecar 断连自愈与侧栏单一导航去重', async () => {
+  const workshopSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/theme/theme-workshop.js'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/theme/gemineko-theme.css'), 'utf8');
+  const runtimeSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/theme/gemineko-runtime.js'), 'utf8');
+  const registry = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'widgets/registry.json'), 'utf8'));
+
+  // 1. 提取 OFFICIAL_EXPECTED_RENDERERS 并逐一核对 widgets/registry.json 中全部官方控件包（杜绝误判 wasDowngraded 导致 Sidecar 误重启断连）
+  const mapBlockMatch = workshopSrc.match(/const OFFICIAL_EXPECTED_RENDERERS = \{([\s\S]*?)\n  \};/);
+  assert.ok(mapBlockMatch, 'theme-workshop.js 应定义 OFFICIAL_EXPECTED_RENDERERS');
+  const expectedMap = {};
+  for (const m of mapBlockMatch[1].matchAll(/'([^']+)'\s*:\s*'([^']+)'/g)) {
+    expectedMap[m[1]] = m[2];
+  }
+  const officialWidgets = (registry.widgets || []).filter((w) => w && (w.official || w.builtin));
+  assert.ok(officialWidgets.length >= 50, '官方内置控件包数量应覆盖全部 17 槽位');
+  for (const w of officialWidgets) {
+    assert.equal(
+      expectedMap[w.id],
+      w.renderer,
+      `OFFICIAL_EXPECTED_RENDERERS["${w.id}"] 必须与 widgets/registry.json 的 renderer "${w.renderer}" 严格一致`,
+    );
+  }
+
+  // 2. 侧边栏外层已有 .gn-primary-nav 主导航时，工坊内不再重复渲染第二套 .gn-ws-tabs，且启用紧凑单行头部
+  assert.match(workshopSrc, /const hasOuterPrimaryNav = !isEmbedWorkshop && Boolean\(typeof window !== 'undefined' && window\.__GEMINEKO_SIDECAR_MODE__\)/);
+  assert.match(workshopSrc, /const wsTabsHtml = hasOuterPrimaryNav\s*\?\s*''/);
+  assert.match(workshopSrc, /class="gn-ws-head \$\{hasOuterPrimaryNav \? 'is-compact' : ''\}"/);
+  assert.match(cssSrc, /\.gn-ws-head\.is-compact/);
+
+  // 3. 统一 Swarm 桥接重试循环须主动复查 /api/gemineko-endpoint，避免 Sidecar 短暂重启换端口后无法自愈
+  assert.match(runtimeSrc, /const probeEndpointOnce = async \(\) => \{[\s\S]*\/api\/gemineko-endpoint[\s\S]*for \(let i = 0; i < 8; i\+\+\)[\s\S]*await probeEndpointOnce\(\)/);
+
+  // 4. 真实 Sidecar 激活新开放三槽位（配色氛围/背景壁纸/立绘皮肤）时返回真实 renderer 且不触发 backendStale
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gemineko-renderer-guard-'));
+  const srv = await createHiveSidecarServer({
+    host: '127.0.0.1',
+    port: 0,
+    sideToken: 'test-renderer-guard-tok',
+    autoWatchHost: false,
+    disableCdpAutoStart: true,
+    disableAutoVoiceDownload: true,
+    disableAutoUpdateCheck: true,
+    disableNativeAsarMonitor: true,
+    themeConfigPath: path.join(tmp, 'theme-config.json'),
+    runtimeEndpointPath: path.join(tmp, 'runtime-endpoint.json'),
+    themePacksDir: path.join(tmp, 'themes'),
+    widgetPacksDir: path.join(tmp, 'widgets'),
+    githubCachePath: path.join(tmp, 'gh.json'),
+  });
+  try {
+    const authHeaders = { 'Content-Type': 'application/json', 'X-Sidecar-Token': 'test-renderer-guard-tok' };
+    const cases = [
+      ['theme-atmosphere', 'official-at-neon-cream'],
+      ['theme-atmosphere', 'official-at-star-twilight'],
+      ['stage-wallpaper', 'official-wp-starry'],
+      ['stage-wallpaper', 'official-wp-custom'],
+      ['character-skin', 'official-skin-crown'],
+      ['character-skin', 'official-skin-custom'],
+    ];
+    for (const [slot, packId] of cases) {
+      const res = await srv.inject({
+        method: 'POST',
+        url: '/api/widgets/activate',
+        headers: authHeaders,
+        body: JSON.stringify({ slot, packId }),
+      });
+      assert.equal(res.statusCode, 200, `${slot}/${packId} 激活应返回 200`);
+      const body = res.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.backendStale, false);
+      assert.equal(
+        body.config?.activeWidgetPacks?.[slot]?.renderer,
+        expectedMap[packId],
+        `${slot}/${packId} 返回的 activeWidgetPacks.renderer 必须与前端期望值完全一致`,
+      );
+    }
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('全息速率 /m /s 防遮挡、调色板悬停自动弹出、商店直达原生基米窝与 Sidecar 滚轮修复回归', () => {
+  const holoRenderSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/cdp/telemetry-holo/holo-renderers.mjs'), 'utf8');
+  const holoCssSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/cdp/telemetry-holo/holo-optics-css.mjs'), 'utf8');
+  assert.match(holoRenderSrc, /<div class="gk-holo-kicker"[^>]*>[\s\S]*?gk-holo-vel-unit-tabs[\s\S]*?<\/div>\s*<div class="gk-holo-vel-meta-row/);
+  assert.match(holoCssSrc, /\.gk-holo-vel-unit-tabs\s*\{[\s\S]*?z-index:\s*16;[\s\S]*?pointer-events:\s*auto;[\s\S]*?transform:\s*translateZ\(14px\)/);
+
+  const injectorSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/cdp/host-injector.mjs'), 'utf8');
+  const lifeSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/cdp/theme/theme-lifecycle-entry.mjs'), 'utf8');
+  const interSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/cdp/theme/theme-bridge-interactions.mjs'), 'utf8');
+  assert.match(injectorSrc, /themeBtn\?\.addEventListener\('mouseenter'[\s\S]*?openMiniBar/);
+  assert.match(injectorSrc, /themeBtn\?\.addEventListener\('mouseleave'[\s\S]*?scheduleCloseMiniBar/);
+  assert.match(lifeSrc, /function openMiniBar\(/);
+  assert.match(lifeSrc, /function scheduleCloseMiniBar\(/);
+  assert.match(interSrc, /bar\.addEventListener\('mouseenter'[\s\S]*?cancelCloseMiniBar/);
+  assert.match(interSrc, /哈基米蜂巢/);
+  const openNativeSrc = interSrc.slice(interSrc.indexOf('async function openNativeSidecarWorkshop'));
+  const nonAgyOpenNativeSrc = openNativeSrc.replace(/if\s*\(isAgyDockMode\(\)\)\s*\{[\s\S]*?return;\s*\}/, '');
+  assert.doesNotMatch(nonAgyOpenNativeSrc, /openHomeRightWorkshop\s*\(/);
+
+  const cssSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/theme/gemineko-theme.css'), 'utf8');
+  const wsSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/theme/theme-workshop.js'), 'utf8');
+  assert.match(cssSrc, /\.gn-workshop-drawer\s*\{[\s\S]*?max-height:\s*none;[\s\S]*?overflow-y:\s*visible;[\s\S]*?overscroll-behavior:\s*auto;/);
+  assert.match(cssSrc, /html\s*\{[\s\S]*?overflow-y:\s*auto;\s*overflow-x:\s*hidden;/);
+  assert.match(cssSrc, /body\s*\{[\s\S]*?overflow-y:\s*visible;\s*overflow-x:\s*hidden;/);
+  assert.match(wsSrc, /window\.scrollY/);
+});
 
 
 

@@ -54,6 +54,33 @@ export function getThemeBridgeInteractionsSnippet() {
         .catch(() => {});
     }
 
+    function patchDockConfig(dockPatch, opts = null) {
+      if (stopped) return null;
+      const curDock = getDockConfig();
+      const mergedInput = dockPatch && typeof dockPatch === 'object'
+        ? { ...curDock, ...dockPatch }
+        : curDock;
+      const nextDock = writeHostDockCfg(mergedInput) || normDockCfg(mergedInput, curDock);
+      applyConfig({ ...cfg, dock: nextDock });
+      if (!opts || opts.persist !== false) {
+        persistPatch({ dock: nextDock });
+      }
+      try {
+        window.dispatchEvent(new CustomEvent('gemineko:dock-config-updated', { detail: nextDock }));
+      } catch {}
+      if (!opts || opts.skipDockApiSync !== true) {
+        try { window.__GEMINEKO_DOCK_API__?.syncPosition?.(); } catch {}
+      }
+      return nextDock;
+    }
+
+    if (typeof window !== 'undefined') {
+      window.__GEMINEKO_DOCK_CONFIG_BRIDGE__ = {
+        patchDock: (dockPatch, opts) => patchDockConfig(dockPatch, opts),
+        getDock: () => getDockConfig(),
+      };
+    }
+
     function onDockPoke(role, clientX, clientY, anchorEl = null) {
       const r = ROLE_PALETTES[role] ? role : 'neon';
       const pts = addIntimacy(r);
@@ -162,6 +189,251 @@ export function getThemeBridgeInteractionsSnippet() {
       }
     }
 
+    const PRIVACY_EYE_OPEN_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 12s3.6-6.5 9.8-6.5 9.8 6.5 9.8 6.5-3.6 6.5-9.8 6.5S2.2 12 2.2 12Z"/><circle cx="12" cy="12" r="2.8"/></svg>';
+    const PRIVACY_EYE_MASK_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5.5c6.2 0 9.8 6.5 9.8 6.5a16.8 16.8 0 0 1-3.32 4.1"/><path d="M6.61 6.61A13.5 13.5 0 0 0 2.2 12s3.6 6.5 9.8 6.5a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2.5" y1="2.5" x2="21.5" y2="21.5"/></svg>';
+    const PRIVACY_FOLDER_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>';
+    const PRIVACY_FILTER_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="3 5 21 5 14 13 14 19 10 21 10 13 3 5"/></svg>';
+    const PRIVACY_REFRESH_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.5-4.7L3 9"/><polyline points="3 4 3 9 8 9"/><path d="M4 13a8 8 0 0 0 14.5 4.7L21 15"/><polyline points="21 20 21 15 16 15"/></svg>';
+
+    function resolvePrivacyShowcaseLang() {
+      const mode = String(cfg?.i18n?.mode || 'auto').toLowerCase();
+      if (mode === 'off') return 'en';
+      if (mode === 'zh') return 'zh';
+      return 'neko';
+    }
+
+    function buildPrivacyShowcaseData(lang) {
+      if (lang === 'en') {
+        return {
+          sectionTitle: 'Workspaces',
+          moreLabel: 'See less',
+          groups: [
+            {
+              name: 'gemineko-studio',
+              more: true,
+              rows: [
+                { id: 'ps-1', title: 'Aurora Palette & Glass Layers', selected: true, star: true },
+                { id: 'ps-2', title: 'Sidebar Blur & Contrast Tuning', time: '4m' },
+                { id: 'ps-3', title: 'Light Cream Theme Typography', time: '21m' },
+                { id: 'ps-4', title: 'Spring Motion Curve Polish', time: '1h' },
+                { id: 'ps-5', title: 'Retina SVG Icon Alignment', time: '3h' },
+              ],
+            },
+            {
+              name: 'starlight-canvas',
+              rows: [
+                { id: 'ps-6', title: 'Fluid Refraction Shader Lab', spinning: true, star: true },
+                { id: 'ps-7', title: 'Dual-Theme Token Generator', time: '1d' },
+                { id: 'ps-8', title: 'Reduced Motion Accessibility', time: '2d' },
+              ],
+            },
+            {
+              name: 'nebula-notes',
+              rows: [
+                { id: 'ps-9', title: 'Tag Search Index Refactor', time: '3d' },
+                { id: 'ps-10', title: 'Markdown Preview Card Styling', time: '5d' },
+              ],
+            },
+            {
+              name: 'playground',
+              rows: [
+                { id: 'ps-11', title: 'WebAudio Chime Synthesizer', time: '6d' },
+                { id: 'ps-12', title: 'Minimal Pomodoro Widget', time: '1w' },
+              ],
+            },
+          ],
+        };
+      }
+      return {
+        sectionTitle: lang === 'zh' ? '工作区' : '猫窝项目',
+        moreLabel: '收起',
+        groups: [
+          {
+            name: 'gemineko-studio',
+            more: true,
+            rows: [
+              { id: 'ps-1', title: '星穹极光主题调色与微光层', selected: true, star: true },
+              { id: 'ps-2', title: '侧栏毛玻璃层次与质感调优', time: '4分钟前' },
+              { id: 'ps-3', title: '浅色奶油纸排版对比度校对', time: '21分钟前' },
+              { id: 'ps-4', title: '弹窗微交互缓动曲线打磨', time: '1小时前' },
+              { id: 'ps-5', title: '图标矢量规范与高分屏适配', time: '3小时前' },
+            ],
+          },
+          {
+            name: 'starlight-canvas',
+            rows: [
+              { id: 'ps-6', title: '流体折射着色器参数实验', spinning: true, star: true },
+              { id: 'ps-7', title: '深浅双主题色阶自动化脚本', time: '昨天' },
+              { id: 'ps-8', title: '动画帧率降级与无障碍适配', time: '2天前' },
+            ],
+          },
+          {
+            name: 'nebula-notes',
+            rows: [
+              { id: 'ps-9', title: '本地知识库标签检索重构', time: '3天前' },
+              { id: 'ps-10', title: 'Markdown 预览卡片样式美化', time: '5天前' },
+            ],
+          },
+          {
+            name: 'playground',
+            rows: [
+              { id: 'ps-11', title: '轻音效 WebAudio 合成原型', time: '6天前' },
+              { id: 'ps-12', title: '极简番茄钟桌面小组件', time: '1周前' },
+            ],
+          },
+        ],
+      };
+    }
+
+    function escPrivacyHtml(str) {
+      return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function renderPrivacyShowcaseMarkup(lang) {
+      const data = buildPrivacyShowcaseData(lang);
+      const parts = [
+        '<div class="gk-ps-sec">',
+        '<span class="gk-ps-sec-title"><span class="gk-ps-sec-bar"></span><span>' + escPrivacyHtml(data.sectionTitle) + '</span></span>',
+        '<span class="gk-ps-sec-icons" aria-hidden="true">' + PRIVACY_FILTER_SVG + PRIVACY_REFRESH_SVG + '</span>',
+        '</div>',
+      ];
+      for (const grp of data.groups) {
+        parts.push('<div class="gk-ps-group">');
+        parts.push(
+          '<button type="button" class="gk-ps-proj" aria-expanded="true">'
+          + PRIVACY_FOLDER_SVG
+          + '<span class="gk-ps-proj-name">' + escPrivacyHtml(grp.name) + '</span>'
+          + '</button>'
+        );
+        parts.push('<div class="gk-ps-collapse"><div class="gk-ps-list">');
+        for (const row of grp.rows) {
+          const cls = ['gk-ps-row'];
+          if (row.selected) cls.push('is-selected');
+          if (row.spinning) cls.push('is-spinning');
+          const rightPart = row.star
+            ? '<span class="gk-ps-row-star" aria-hidden="true">✦</span>'
+            : (row.time ? '<span class="gk-ps-row-time">' + escPrivacyHtml(row.time) + '</span>' : '');
+          parts.push(
+            '<button type="button" class="' + cls.join(' ') + '" data-ps-row="' + escPrivacyHtml(row.id) + '"'
+            + (row.selected ? ' data-selected="true"' : '') + '>'
+            + '<span class="gk-ps-row-title">' + escPrivacyHtml(row.title) + '</span>'
+            + rightPart
+            + '</button>'
+          );
+        }
+        if (grp.more) {
+          parts.push('<div class="gk-ps-more">' + escPrivacyHtml(data.moreLabel) + '</div>');
+        }
+        parts.push('</div></div></div>');
+      }
+      return parts.join('');
+    }
+
+    function syncPrivacyWsShowcase(sbRoot) {
+      let el = document.getElementById(PRIVACY_WS_SHOWCASE_ID);
+      if (!cfg.enabled) {
+        if (el) el.remove();
+        return;
+      }
+      if (!cfg.privacyHideWorkspaces) {
+        if (el) {
+          el.classList.remove('is-visible');
+          el.style.display = 'none';
+        }
+        return;
+      }
+      const sb = sbRoot || document.querySelector('aside.bg-sidebar, div.h-full.bg-sidebar');
+      const sbRect = sb?.getBoundingClientRect?.();
+      if (!sb || !sbRect || sbRect.width < 110 || sbRect.height < 160) {
+        if (el) {
+          el.classList.remove('is-visible');
+          el.style.display = 'none';
+        }
+        return;
+      }
+      let navBottom = 0;
+      const topNavs = sb.querySelectorAll?.('[data-testid="new-conversation-button"], [data-testid="automations-button"], [data-testid="app-icon-new-conversation-button"], [data-gk-sb-nav-btn="1"]') || [];
+      for (const nav of topNavs) {
+        if (nav.matches?.('[data-testid="settings-button"]')) continue;
+        const r = nav.getBoundingClientRect?.();
+        if (!r || r.height < 14) continue;
+        if (r.bottom > sbRect.top + 20 && r.bottom < sbRect.bottom - 80 && r.bottom > navBottom) {
+          navBottom = r.bottom;
+        }
+      }
+      let secTop = Infinity;
+      const wsAnchors = sb.querySelectorAll?.('[data-testid="section-header"], [data-gk-privacy-ws-scroll="1"]') || [];
+      for (const node of wsAnchors) {
+        const r = node.getBoundingClientRect?.();
+        if (!r || r.height < 10) continue;
+        if (r.top >= sbRect.top + 36 && r.top < sbRect.bottom - 80 && r.top < secTop) {
+          secTop = r.top;
+        }
+      }
+      let topY = Math.round(sbRect.top + 148);
+      if (Number.isFinite(secTop) && (!navBottom || secTop >= navBottom - 4)) {
+        topY = Math.round(secTop);
+      } else if (navBottom > 0) {
+        topY = Math.round(navBottom + 8);
+      }
+      const setBtn = sb.querySelector?.('[data-testid="settings-button"]') || document.querySelector('[data-testid="settings-button"]');
+      const setRect = setBtn?.getBoundingClientRect?.();
+      const bottomY = (setRect && setRect.top > topY + 60 && setRect.top <= sbRect.bottom + 8)
+        ? Math.round(setRect.top - 4)
+        : Math.round(sbRect.bottom - 48);
+      const availH = bottomY - topY;
+      if (availH < 64) {
+        if (el) {
+          el.classList.remove('is-visible');
+          el.style.display = 'none';
+        }
+        return;
+      }
+      if (!el) {
+        el = document.createElement('div');
+        el.id = PRIVACY_WS_SHOWCASE_ID;
+        el.setAttribute('data-gemineko-own', '1');
+        el.setAttribute('aria-label', '脱敏演示工作区列表');
+        el.addEventListener('click', (ev) => {
+          const projBtn = ev.target?.closest?.('.gk-ps-proj');
+          if (projBtn) {
+            const grp = projBtn.closest('.gk-ps-group');
+            if (grp) {
+              const nextCollapsed = !grp.classList.contains('is-collapsed');
+              grp.classList.toggle('is-collapsed', nextCollapsed);
+              projBtn.setAttribute('aria-expanded', nextCollapsed ? 'false' : 'true');
+            }
+            return;
+          }
+          const rowBtn = ev.target?.closest?.('.gk-ps-row');
+          if (rowBtn) {
+            el.querySelectorAll('.gk-ps-row.is-selected').forEach((n) => {
+              n.classList.remove('is-selected');
+              n.removeAttribute('data-selected');
+            });
+            rowBtn.classList.add('is-selected');
+            rowBtn.setAttribute('data-selected', 'true');
+          }
+        });
+        document.body?.appendChild(el);
+      }
+      const lang = resolvePrivacyShowcaseLang();
+      if (el.getAttribute('data-gk-ps-lang') !== lang) {
+        el.setAttribute('data-gk-ps-lang', lang);
+        el.innerHTML = renderPrivacyShowcaseMarkup(lang);
+      }
+      el.style.left = Math.round(sbRect.left) + 'px';
+      el.style.top = topY + 'px';
+      el.style.width = Math.round(sbRect.width) + 'px';
+      el.style.height = availH + 'px';
+      el.style.display = 'flex';
+      el.classList.add('is-visible');
+    }
+
     function togglePrivacyHideWorkspaces() {
       const next = !Boolean(cfg.privacyHideWorkspaces);
       writeHostPrivacyWs(next);
@@ -173,6 +445,7 @@ export function getThemeBridgeInteractionsSnippet() {
       let btn = document.getElementById(PRIVACY_WS_BTN_ID);
       if (!cfg.enabled) {
         if (btn) btn.remove();
+        syncPrivacyWsShowcase(sbRoot);
         return;
       }
       const sb = sbRoot || document.querySelector('aside.bg-sidebar, div.h-full.bg-sidebar');
@@ -180,12 +453,14 @@ export function getThemeBridgeInteractionsSnippet() {
       const rect = setBtn?.getBoundingClientRect?.();
       if (!sb || !rect || rect.width < 40 || rect.height < 16) {
         if (btn) btn.style.display = 'none';
+        syncPrivacyWsShowcase(sb);
         return;
       }
       if (!btn) {
         btn = document.createElement('button');
         btn.id = PRIVACY_WS_BTN_ID;
         btn.type = 'button';
+        btn.setAttribute('data-gemineko-own', '1');
         btn.addEventListener('click', (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
@@ -193,15 +468,22 @@ export function getThemeBridgeInteractionsSnippet() {
         });
         document.body?.appendChild(btn);
       }
-      const hidden = Boolean(cfg.privacyHideWorkspaces);
+      const masked = Boolean(cfg.privacyHideWorkspaces);
+      const nextState = masked ? 'masked' : 'normal';
       btn.style.display = 'inline-flex';
-      btn.textContent = hidden ? '🙈' : '👁️';
-      btn.title = hidden
-        ? '已隐藏侧边栏所有工作区 · 点击恢复显示（快捷键 Alt+Shift+H）'
-        : '一键隐藏侧边栏所有工作区（脱敏录制 · 快捷键 Alt+Shift+H）';
-      btn.classList.toggle('is-active', hidden);
+      if (btn.getAttribute('data-gk-privacy-state') !== nextState) {
+        btn.setAttribute('data-gk-privacy-state', nextState);
+        btn.innerHTML = masked ? PRIVACY_EYE_MASK_SVG : PRIVACY_EYE_OPEN_SVG;
+      }
+      btn.setAttribute('aria-pressed', masked ? 'true' : 'false');
+      btn.setAttribute('aria-label', masked ? '退出脱敏演示模式' : '开启侧边栏脱敏演示模式');
+      btn.title = masked
+        ? '脱敏演示中（已替换为假工作区与会话）· 点击恢复真实列表（快捷键 Alt+Shift+H）'
+        : '一键脱敏（替换为演示工作区与假会话，方便截图晒主题 · 快捷键 Alt+Shift+H）';
+      btn.classList.toggle('is-active', masked);
       btn.style.left = Math.max(8, Math.round(rect.right - 30)) + 'px';
       btn.style.top = Math.max(8, Math.round(rect.top + (rect.height - 26) / 2)) + 'px';
+      syncPrivacyWsShowcase(sb);
     }
 
     function ensureMiniBar() {
@@ -239,9 +521,11 @@ export function getThemeBridgeInteractionsSnippet() {
           <button class="gk-mini-chip" data-i18n="off">English</button>
         </div>
         <div class="gk-mini-row" style="margin-top:4px;">
-          <button class="gk-mini-chip" data-act="open-achievements">🏆 成就</button>
+          <button class="gk-mini-chip" data-act="open-skins" title="在右侧《基米窝》切换角色立绘皮肤、壁纸与自定义替换">👗 换装/壁纸</button>
           <button class="gk-mini-chip" data-act="meme-picker">😸 表情库</button>
-          <button class="gk-mini-chip" data-act="toggle-privacy-ws" title="一键隐藏侧边栏所有工作区与对话列表，方便脱敏录屏（快捷键 Alt+Shift+H）">🙈 隐工作区</button>
+          <button class="gk-mini-chip" data-act="toggle-privacy-ws" title="一键替换为演示工作区与假会话，方便脱敏截图晒主题（快捷键 Alt+Shift+H）">🎭 脱敏演示</button>
+          <button class="gk-mini-chip" data-act="toggle-dock-lock" title="锁定或解锁主窗口小猫挂件拖动位置">🔓 解锁</button>
+          <button class="gk-mini-chip" data-act="reset-dock-pos" title="清除自定义拖动位置，归位到输入框默认停靠">↺ 归位</button>
           <button class="gk-mini-chip" data-act="toggle-focus">专注 0fps</button>
           <button class="gk-mini-chip" data-act="toggle-enabled">总开关</button>
         </div>
@@ -269,6 +553,15 @@ export function getThemeBridgeInteractionsSnippet() {
           persistPatch({ focusMode: next });
         } else if (act === 'toggle-privacy-ws') {
           togglePrivacyHideWorkspaces();
+        } else if (act === 'toggle-dock-lock') {
+          const curDock = getDockConfig();
+          patchDockConfig({ locked: !curDock.locked });
+        } else if (act === 'reset-dock-pos') {
+          patchDockConfig({ position: null });
+          if (bar.classList.contains('is-open')) {
+            const dockBtn = document.querySelector('#' + ctx.dockId + ' .gk-dock-theme-btn');
+            positionMiniBar(dockBtn);
+          }
         } else if (act === 'toggle-enabled') {
           const next = !cfg.enabled;
           applyConfig({ ...cfg, enabled: next });
@@ -282,10 +575,16 @@ export function getThemeBridgeInteractionsSnippet() {
         } else if (act === 'open-workshop') {
           bar.classList.remove('is-open');
           openNativeSidecarWorkshop('store');
-        } else if (act === 'open-achievements') {
+        } else if (act === 'open-skins') {
           bar.classList.remove('is-open');
-          openNativeSidecarWorkshop('achievements');
+          openNativeSidecarWorkshop('widgets');
         }
+      });
+      bar.addEventListener('mouseenter', () => {
+        cancelCloseMiniBar();
+      });
+      bar.addEventListener('mouseleave', () => {
+        scheduleCloseMiniBar(260);
       });
       document.body?.appendChild(bar);
       return bar;
@@ -294,15 +593,38 @@ export function getThemeBridgeInteractionsSnippet() {
     function positionMiniBar(anchorBtn) {
       const bar = document.getElementById(MINI_BAR_ID);
       if (!bar || !bar.classList.contains('is-open')) return;
-      const barW = bar.offsetWidth || 308;
-      const barH = bar.offsetHeight || 220;
-      const r = anchorBtn && typeof anchorBtn.getBoundingClientRect === 'function'
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 800;
+      const pad = 12;
+      const gap = 10;
+      const barW = Math.min(bar.offsetWidth || 308, Math.max(120, vw - pad * 2));
+      const barH = Math.min(bar.offsetHeight || 220, Math.max(120, vh - pad * 2));
+      const rawRect = anchorBtn && typeof anchorBtn.getBoundingClientRect === 'function'
         ? anchorBtn.getBoundingClientRect()
-        : { left: 16, right: 320, top: window.innerHeight - 100 };
-      const preferRight = getDockConfig().side === 'right' || r.left + barW > window.innerWidth - 12;
+        : null;
+      const hasValidRect = Boolean(rawRect && (rawRect.width > 0 || rawRect.height > 0));
+      const r = hasValidRect
+        ? rawRect
+        : { left: 16, right: 320, top: vh - 100, bottom: vh - 76, width: 304, height: 24 };
+
+      const anchorCenterX = (r.left + r.right) / 2;
+      const spaceRightAlignLeft = vw - pad - r.left;
+      const spaceLeftAlignRight = r.right - pad;
+      let preferRight = getDockConfig().side === 'right' || anchorCenterX > vw / 2 || r.left + barW > vw - pad;
+      if (preferRight && spaceLeftAlignRight < barW && spaceRightAlignLeft > spaceLeftAlignRight) {
+        preferRight = false;
+      } else if (!preferRight && spaceRightAlignLeft < barW && spaceLeftAlignRight > spaceRightAlignLeft) {
+        preferRight = true;
+      }
       const rawLeft = preferRight ? Math.round(r.right - barW) : Math.round(r.left);
-      const left = Math.max(12, Math.min(Math.max(12, window.innerWidth - barW - 12), rawLeft));
-      const top = Math.max(16, Math.round(r.top - barH - 10));
+      const left = Math.max(pad, Math.min(Math.max(pad, vw - barW - pad), rawLeft));
+
+      const spaceAbove = r.top - pad - gap;
+      const spaceBelow = vh - pad - gap - r.bottom;
+      const placeBelow = spaceAbove < barH && (spaceBelow >= barH || spaceBelow > spaceAbove);
+      const rawTop = placeBelow ? Math.round(r.bottom + gap) : Math.round(r.top - barH - gap);
+      const top = Math.max(pad, Math.min(Math.max(pad, vh - barH - pad), rawTop));
+
       bar.style.left = left + 'px';
       bar.style.top = top + 'px';
     }
@@ -324,6 +646,21 @@ export function getThemeBridgeInteractionsSnippet() {
       if (focusBtn) focusBtn.classList.toggle('is-active', Boolean(cfg.focusMode));
       const privBtn = bar.querySelector('[data-act="toggle-privacy-ws"]');
       if (privBtn) privBtn.classList.toggle('is-active', Boolean(cfg.privacyHideWorkspaces));
+      const dockCfg = getDockConfig();
+      const lockBtn = bar.querySelector('[data-act="toggle-dock-lock"]');
+      if (lockBtn) {
+        const isLocked = Boolean(dockCfg.locked);
+        lockBtn.classList.toggle('is-active', isLocked);
+        lockBtn.setAttribute('aria-pressed', isLocked ? 'true' : 'false');
+        lockBtn.textContent = isLocked ? '🔒 锁定位置' : '🔓 解锁';
+      }
+      const resetBtn = bar.querySelector('[data-act="reset-dock-pos"]');
+      if (resetBtn) {
+        resetBtn.setAttribute('data-has-custom-pos', dockCfg.position ? '1' : '0');
+        resetBtn.title = dockCfg.position
+          ? '清除自定义拖动位置，归位到输入框默认停靠'
+          : '当前已在默认停靠位置（点击可重新对齐）';
+      }
       const enBtn = bar.querySelector('[data-act="toggle-enabled"]');
       if (enBtn) {
         enBtn.classList.toggle('is-active', Boolean(cfg.enabled));
@@ -360,7 +697,7 @@ export function getThemeBridgeInteractionsSnippet() {
           hint.id = FIRST_RUN_HINT_ID;
           hint.innerHTML = isAgyDockMode()
             ? '<div>✨ 点击旁边 <strong>🎨</strong> 可快切主题；点击下方可展开<strong>主题与控件商店</strong>、<strong>成就皮肤</strong>喵～</div><div class="gk-hint-actions"><button type="button" class="gk-hint-btn is-primary" data-hint-act="open-store">🏪 展开浮窗商店</button><button type="button" class="gk-hint-btn" data-hint-act="dismiss">知道了</button></div>'
-            : '<div>✨ 点击旁边 <strong>🎨</strong> 可快切主题；右侧原生 <strong>《基米窝》</strong> 侧边栏内有完整<strong>主题商店</strong>、<strong>成就皮肤</strong>与全部设置喵～</div><div class="gk-hint-actions"><button type="button" class="gk-hint-btn is-primary" data-hint-act="open-store">🏪 展开商店与设置</button><button type="button" class="gk-hint-btn" data-hint-act="dismiss">知道了</button></div>';
+            : '<div>✨ 点击旁边 <strong>🎨</strong> 可快切主题；右侧原生 <strong>《基米窝》</strong> 侧边栏内有完整<strong>主题商店</strong>、<strong>控件换装</strong>与全部设置喵～</div><div class="gk-hint-actions"><button type="button" class="gk-hint-btn is-primary" data-hint-act="open-store">🏪 展开商店与设置</button><button type="button" class="gk-hint-btn" data-hint-act="dismiss">知道了</button></div>';
           hint.addEventListener('click', (ev) => {
             const btn = ev.target.closest('button');
             if (!btn) return;
@@ -379,8 +716,13 @@ export function getThemeBridgeInteractionsSnippet() {
           const hw = hint.offsetWidth || 300;
           const hh = hint.offsetHeight || 96;
           if (r && r.width > 0 && r.height > 0) {
-            const left = Math.max(12, Math.min(window.innerWidth - hw - 12, Math.round(r.left)));
-            const top = Math.max(16, Math.round(r.top - hh - 12));
+            const vw = window.innerWidth || 1280;
+            const vh = window.innerHeight || 800;
+            const left = Math.max(12, Math.min(Math.max(12, vw - hw - 12), Math.round(r.left)));
+            const aboveTop = Math.round(r.top - hh - 12);
+            const belowTop = Math.round(r.bottom + 12);
+            const rawTop = (aboveTop < 16 && belowTop + hh <= vh - 16) ? belowTop : aboveTop;
+            const top = Math.max(16, Math.min(Math.max(16, vh - hh - 16), rawTop));
             hint.style.left = left + 'px';
             hint.style.top = top + 'px';
           } else {
@@ -403,7 +745,7 @@ export function getThemeBridgeInteractionsSnippet() {
 
     function showSidecarGuide(tab = 'store') {
       dismissSidecarGuide();
-      const tabLabel = tab === 'achievements' ? '成就殿堂 / 皮肤' : (tab === 'workshop' ? '精细工坊' : '主题商店 / 设置');
+      const tabLabel = tab === 'widgets' ? '控件商店 / 换装' : (tab === 'workshop' ? '精细工坊' : '主题商店 / 设置');
       const guide = document.createElement('div');
       guide.id = SIDECAR_GUIDE_ID;
       guide.innerHTML = '<div>🏪 点右上角面板图标打开 <strong>「Gemineko Hive · 基米窝」</strong> 侧边栏，即可使用<strong>' + tabLabel + '</strong>（已同步就绪 ✨）</div><div class="gk-guide-actions"><button type="button" class="gk-guide-btn" data-guide-dismiss="1">知道了</button></div>';
@@ -416,7 +758,12 @@ export function getThemeBridgeInteractionsSnippet() {
       sidecarGuideTimer = setTimeout(() => dismissSidecarGuide(), 8000);
     }
 
-    const UNIFIED_SWARM_TAB_RE = /^(?:Swarm|Gemineko\\s*Hive(?:\\s*[·•\\-]\\s*(?:基米窝|Swarm))?|基米窝(?:\\s*[·•\\-]\\s*Swarm)?)$/i;
+    const UNIFIED_SWARM_TAB_RE = /^(?:Swarm|Gemineko\\s*Hive(?:\\s*[·•\\-]\\s*(?:基米窝|Swarm))?|基米窝(?:\\s*[·•\\-]\\s*Swarm)?|哈基米蜂巢(?:\\s*[·•\\-]\\s*Swarm)?)$/i;
+    let pendingWorkshopTab = '';
+
+    function stripUiPrefixSymbol(raw) {
+      return String(raw || '').replace(/^[\\s✦💎🐝⚡✨🎮]+/, '').replace(/\\s+/g, ' ').trim();
+    }
 
     function isNativeTabSelected(el) {
       if (!el) return false;
@@ -467,7 +814,7 @@ export function getThemeBridgeInteractionsSnippet() {
     }
 
     function isSelfOverlayEl(el) {
-      return Boolean(el?.closest?.('#gemineko-home-stage, #gemineko-dock-minibar, #gemineko-privacy-ws-toggle, #gemineko-context-menu, #gemineko-cdp-composer-dock, #' + SIDECAR_GUIDE_ID + ', #' + FIRST_RUN_HINT_ID + ', #' + HOME_WORKSHOP_ID));
+      return Boolean(el?.closest?.('#gemineko-home-stage, #gemineko-dock-minibar, #gemineko-privacy-ws-toggle, #gemineko-privacy-ws-showcase, #gemineko-context-menu, #gemineko-cdp-composer-dock, #' + SIDECAR_GUIDE_ID + ', #' + FIRST_RUN_HINT_ID + ', #' + HOME_WORKSHOP_ID));
     }
 
     function isExcludedHostRegion(el) {
@@ -501,7 +848,7 @@ export function getThemeBridgeInteractionsSnippet() {
       const cands = [...document.querySelectorAll('button, [role="tab"]')];
       for (const el of cands) {
         if (isSelfOverlayEl(el) || el.getAttribute('data-gk-unified-entry') === '1') continue;
-        const txt = String(el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim();
+        const txt = stripUiPrefixSymbol(el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || '');
         if (!txt || !UNIFIED_SWARM_TAB_RE.test(txt)) continue;
         const r = el.getBoundingClientRect();
         if (r.width > 20 && r.height > 14 && r.left > window.innerWidth * 0.42 && r.top < 110) {
@@ -518,7 +865,7 @@ export function getThemeBridgeInteractionsSnippet() {
         const r = el.getBoundingClientRect();
         if (r.width < 32 || r.height < 18 || r.height > 64) return false;
         if (requireRightSide && r.left < window.innerWidth * 0.42 && !el.closest('[data-testid="overview-panel"]')) return false;
-        const txt = String(el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+        const txt = stripUiPrefixSymbol(el.textContent || el.getAttribute('aria-label') || '');
         return /^(?:Plugins|插件|猫窝插件)(?:\\s*[›>▶])?$/i.test(txt);
       };
 
@@ -576,7 +923,7 @@ export function getThemeBridgeInteractionsSnippet() {
         if (el.offsetParent === null && !inFloatingMenu) continue;
         const r = el.getBoundingClientRect();
         if (r.width < 40 || r.height < 12 || r.height > 76) continue;
-        const txt = String(el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+        const txt = stripUiPrefixSymbol(el.textContent || el.getAttribute('aria-label') || '');
         if (!txt || txt.length > 48) continue;
         if (UNIFIED_SWARM_TAB_RE.test(txt)) {
           const target = el.closest('[role="menuitem"], [role="option"], [data-radix-collection-item], button, a, li') || el;
@@ -708,7 +1055,7 @@ export function getThemeBridgeInteractionsSnippet() {
         for (const el of rows) {
           if (el.getAttribute('data-gk-unified-entry') === '1') continue;
           if (el.children.length > 5) continue;
-          const txt = String(el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+          const txt = stripUiPrefixSymbol(el.textContent || el.getAttribute('aria-label') || '');
           if (!/^(?:Plugins|插件|猫窝插件)(?:\\s*[›>▶])?$/i.test(txt)) continue;
           const r = el.getBoundingClientRect();
           if (r.width < 48 || r.height < 18 || r.height > 64) continue;
@@ -724,7 +1071,7 @@ export function getThemeBridgeInteractionsSnippet() {
         entry.setAttribute('data-gk-unified-entry', '1');
         entry.setAttribute('data-gemineko-own', '1');
         entry.setAttribute('role', pluginsRow.getAttribute('role') || 'menuitem');
-        entry.title = isZh ? '直达合体「基米窝 · Swarm」面板（蜂巢 + 主题商店 + 工坊 + 成就，绝不双开）' : 'Open unified Gemineko Hive · Swarm panel';
+        entry.title = isZh ? '直达合体「基米窝 · Swarm」面板（蜂巢 + 主题商店 + 控件商店 + 工坊，绝不双开）' : 'Open unified Gemineko Hive · Swarm panel';
         const iconHtml = iconUrl
           ? '<img class="gk-uh-icon" src="' + iconUrl + '" alt="" draggable="false" />'
           : '<span class="gk-uh-icon" aria-hidden="true">✦</span>';
@@ -760,8 +1107,10 @@ export function getThemeBridgeInteractionsSnippet() {
     }
 
     function openHomeRightWorkshop(tab = 'store') {
-      const allowedTabs = new Set(['store', 'widgets', 'workshop', 'achievements']);
-      const cleanTab = allowedTabs.has(String(tab || '').toLowerCase()) ? String(tab).toLowerCase() : 'store';
+      const allowedTabs = new Set(['store', 'widgets', 'workshop']);
+      const rawTab = String(tab || '').toLowerCase();
+      const mappedTab = rawTab === 'achievements' ? 'widgets' : rawTab;
+      const cleanTab = allowedTabs.has(mappedTab) ? mappedTab : 'store';
       if (!ctx.server) {
         showSpeechBubble('主题服务尚未就绪，请稍后再试✨', 2400);
         return;
@@ -821,6 +1170,11 @@ export function getThemeBridgeInteractionsSnippet() {
             origin: String(ctx.server).replace(/\\/+$/, ''),
             token: String(ctx.token || ''),
           }, replyOrigin);
+          if (pendingWorkshopTab) {
+            const tabToSend = pendingWorkshopTab;
+            pendingWorkshopTab = '';
+            ev.source?.postMessage({ type: 'gemineko:open-workshop', tab: tabToSend }, replyOrigin);
+          }
         } catch {}
       }
     }
@@ -836,28 +1190,29 @@ export function getThemeBridgeInteractionsSnippet() {
     }
 
     async function openNativeSidecarWorkshop(tab = 'store') {
-      const allowedTabs = new Set(['hive', 'store', 'widgets', 'workshop', 'achievements']);
-      const cleanTab = allowedTabs.has(String(tab || '').toLowerCase()) ? String(tab).toLowerCase() : 'store';
+      const allowedTabs = new Set(['hive', 'store', 'widgets', 'workshop']);
+      const rawTab = String(tab || '').toLowerCase();
+      const mappedTab = rawTab === 'achievements' ? 'widgets' : rawTab;
+      const cleanTab = allowedTabs.has(mappedTab) ? mappedTab : 'store';
+      pendingWorkshopTab = cleanTab;
       dismissFirstRunHint(true);
       const miniBar = document.getElementById(MINI_BAR_ID);
       if (miniBar) miniBar.classList.remove('is-open');
 
       postEvent({ type: 'open-workshop', tab: cleanTab, role: lastRole || 'neon', source: 'host' });
 
-      const isHomeNoConv = Boolean(
-        document.querySelector('.agy-home, [data-testid="home-greeting"]') &&
-        !document.querySelector('[data-testid="conversation-view"]')
-      );
-      if (isAgyDockMode() || isHomeNoConv) {
+      if (isAgyDockMode()) {
         dismissSidecarGuide();
         openHomeRightWorkshop(cleanTab === 'hive' ? 'store' : cleanTab);
         return;
       }
+      // 非 AGY Dock 模式下始终直达原生《基米窝 · Swarm》Sidecar
       closeHomeRightWorkshop(true);
 
       const activateFrame = (fr) => {
         if (!fr) return false;
         dismissSidecarGuide();
+        pendingWorkshopTab = '';
         const targetOrigin = resolveIframeTargetOrigin(fr);
         if (targetOrigin) {
           try {
@@ -876,7 +1231,10 @@ export function getThemeBridgeInteractionsSnippet() {
       };
 
       const activeFrame = findGeminekoSidecarIframe();
-      if (activateFrame(activeFrame)) return;
+      if (activeFrame) {
+        activateFrame(activeFrame);
+        return;
+      }
 
       const tabBtn = findNativeGeminekoTabButton();
       if (tabBtn) {
@@ -887,6 +1245,15 @@ export function getThemeBridgeInteractionsSnippet() {
         return;
       }
 
+      const directEntryBtn = findGeminekoMenuEntry();
+      if (directEntryBtn) {
+        try { directEntryBtn.scrollIntoView?.({ block: 'nearest' }); } catch {}
+        triggerMenuElement(directEntryBtn);
+        dismissSidecarGuide();
+        const loadedFrame = await waitUntil(findGeminekoSidecarIframe, 2400, 70);
+        if (activateFrame(loadedFrame)) return;
+      }
+
       if (openingSidecarBusy) return;
       openingSidecarBusy = true;
       try {
@@ -895,7 +1262,7 @@ export function getThemeBridgeInteractionsSnippet() {
           const panelToggle = findNativeSidePanelToggle();
           if (panelToggle) {
             panelToggle.click();
-            await waitUntil(() => findGeminekoSidecarIframe() || findNativeGeminekoTabButton() || findPluginsMenuTrigger(), 600, 60);
+            await waitUntil(() => findGeminekoSidecarIframe() || findNativeGeminekoTabButton() || findGeminekoMenuEntry() || findPluginsMenuTrigger(), 600, 60);
           }
           const afterFrame = findGeminekoSidecarIframe();
           if (activateFrame(afterFrame)) return;
@@ -905,6 +1272,14 @@ export function getThemeBridgeInteractionsSnippet() {
             const f2 = await waitUntil(findGeminekoSidecarIframe, 900, 60);
             if (activateFrame(f2)) return;
             return;
+          }
+          const afterDirectEntry = findGeminekoMenuEntry();
+          if (afterDirectEntry) {
+            try { afterDirectEntry.scrollIntoView?.({ block: 'nearest' }); } catch {}
+            triggerMenuElement(afterDirectEntry);
+            dismissSidecarGuide();
+            const f3 = await waitUntil(findGeminekoSidecarIframe, 2400, 70);
+            if (activateFrame(f3)) return;
           }
           pluginTrigger = findPluginsMenuTrigger();
         }
@@ -929,8 +1304,8 @@ export function getThemeBridgeInteractionsSnippet() {
         openingSidecarBusy = false;
       }
 
-      // 兜底：若当前页面未挂出原生分屏插件入口，直接无感展开右侧工坊抽屉
-      openHomeRightWorkshop(cleanTab === 'hive' ? 'store' : cleanTab);
+      // 绝不再回退开启废弃的白色浮层抽屉，仅提示打开原生《基米窝 · Swarm》面板
+      showSidecarGuide(cleanTab);
     }
 `;
 }

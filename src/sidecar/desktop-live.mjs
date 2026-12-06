@@ -1,0 +1,2062 @@
+/**
+ * @file Gemineko Hive · L1 桌面原生会话直连服务（零外部依赖）。
+ * 负责：
+ * 1. 安全解析并零 shell 注入拉起官方 `agentapi`（环境变量优先，Windows 回退解析 `agentapi.bat`）；
+ * 2. 经 `ANTIGRAVITY_LS_ADDRESS` + `x-antigravity-csrf-token` 对接 `product.v1.ConversationService`（Token 严格脱敏）；
+ * 3. 解析 `transcript.jsonl` 四类核心对话条目并过滤内部系统/SDK 噪声；
+ * 4. 提供带增量字节偏移读取与连接池/句柄清理保护的 SSE 实时流；
+ * 5. 提供 6 个 `/api/mobile/desktop/*` 端点处理与 `/api/mobile/status` 摘要构建。
+ */
+
+import { spawn as spawnChild } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+
+export const CONVERSATION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{7,79}$/;
+export const PROJECT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{2,79}$/;
+export const BUILTIN_PROJECT_IDS = new Set(['outside-of-project', 'default-cli-project']);
+export const MODEL_ID_RE = /^[a-zA-Z0-9._-]{2,64}$/;
+export const MAX_MESSAGE_BYTES = 65_536;
+export const MAX_DESKTOP_BODY_BYTES = 68 * 1024;
+export const MAX_WORKSPACE_BODY_BYTES = 16 * 1024;
+export const MAX_WORKSPACE_NAME_CHARS = 80;
+export const MAX_TITLE_CHARS = 120;
+export const TOOL_SUMMARY_MAX_CHARS = 600;
+export const DEFAULT_CONVERSATION_SERVICE_TIMEOUT_MS = 15_000;
+export const DEFAULT_CAPABILITIES_PROBE_TIMEOUT_MS = 2_500;
+export const DEFAULT_AGENTAPI_TIMEOUT_MS = 15_000;
+export const DEFAULT_TRANSCRIPT_POLL_MS = 200;
+export const DEFAULT_STATUS_CACHE_TTL_MS = 5_000;
+export const MAX_AGENTAPI_OUTPUT_BYTES = 1024 * 1024;
+
+/**
+ * 校验对话 ID 是否合法（仅允许 8~80 位字母数字及 _-，彻底杜绝路径穿越）。
+ * @param {string} rawId
+ * @returns {boolean}
+ */
+export function isValidConversationId(rawId) {
+  return typeof rawId === 'string' && CONVERSATION_ID_RE.test(rawId);
+}
+
+/**
+ * 校验工作区项目 ID 是否合法（3~80 位字母数字及 _-，彻底杜绝路径穿越）。
+ * @param {string} rawId
+ * @returns {boolean}
+ */
+export function isValidProjectId(rawId) {
+  return typeof rawId === 'string' && PROJECT_ID_RE.test(rawId);
+}
+
+/**
+ * 将桌面端 `file://` URI 解码为人类可读的规范路径：
+ * - `file:///d%3A/dev/Gemineko%20app` -> `D:/dev/Gemineko app`
+ * - `file:///home/user/my%20proj` -> `/home/user/my proj`
+ * 非法或非 `file://` URI 返回空字符串。
+ * @param {string} uri
+ * @returns {string}
+ */
+export function fileUriToReadablePath(uri) {
+  if (typeof uri !== 'string') return '';
+  let raw = uri.trim();
+  if (!raw || /[\0\r\n]/.test(raw) || !/^file:\/\//i.test(raw)) return '';
+
+  const localhostMatch = /^file:\/\/localhost(\/.*)$/i.exec(raw);
+  const tripleSlashMatch = /^file:\/\/\/(.*)$/i.exec(raw);
+  const driveMatch = /^file:\/\/([a-zA-Z]:[\\/].*)$/i.exec(raw);
+  if (localhostMatch) {
+    raw = localhostMatch[1];
+  } else if (tripleSlashMatch) {
+    raw = `/${tripleSlashMatch[1]}`;
+  } else if (driveMatch) {
+    raw = driveMatch[1];
+  } else {
+    return '';
+  }
+
+  raw = raw.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
+    try {
+      return decodeURIComponent(seq);
+    } catch {
+      return seq;
+    }
+  });
+
+  if (/[\0\r\n]/.test(raw)) return '';
+  raw = raw.replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (/^\/[a-zA-Z]:(?:\/|$)/.test(raw)) {
+    raw = raw.slice(1);
+  }
+
+  const winMatch = /^([a-zA-Z]):(\/.*)?$/.exec(raw);
+  if (winMatch) {
+    const drive = winMatch[1].toUpperCase();
+    let rest = winMatch[2] || '/';
+    if (rest.length > 1) {
+      rest = rest.replace(/\/+$/, '');
+    }
+    return `${drive}:${rest}`;
+  }
+
+  if (!raw.startsWith('/')) return '';
+  return raw.length > 1 ? raw.replace(/\/+$/, '') : '/';
+}
+
+/**
+ * 将本地绝对路径编码为桌面端标准 `folderUri`（如 `file:///d%3A/dev/my-proj`）。
+ * @param {string} resolvedPath
+ * @returns {string}
+ */
+export function readablePathToFileUri(resolvedPath) {
+  const norm = String(resolvedPath || '').trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+  const winMatch = /^([a-zA-Z]):(\/.*)?$/.exec(norm);
+  if (winMatch) {
+    const drive = winMatch[1].toLowerCase();
+    const rest = (winMatch[2] || '/').replace(/\/+$/, '');
+    if (!rest || rest === '/') {
+      return `file:///${drive}%3A/`;
+    }
+    const encoded = rest
+      .split('/')
+      .filter(Boolean)
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    return `file:///${drive}%3A/${encoded}`;
+  }
+  const cleanPosix = norm.replace(/\/+$/, '');
+  if (!cleanPosix || cleanPosix === '/') {
+    return 'file:///';
+  }
+  const encoded = cleanPosix
+    .split('/')
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  return `file:///${encoded}`;
+}
+
+/**
+ * 对错误/原因字符串做敏感凭据脱敏（严禁泄露 ANTIGRAVITY_CSRF_TOKEN）。
+ * @param {unknown} rawText
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {string}
+ */
+export function redactSensitiveText(rawText, env = process.env) {
+  let out = String(rawText ?? '');
+  const csrf = typeof env?.ANTIGRAVITY_CSRF_TOKEN === 'string' ? env.ANTIGRAVITY_CSRF_TOKEN.trim() : '';
+  if (csrf && out.includes(csrf)) {
+    out = out.split(csrf).join('[REDACTED]');
+  }
+  return out;
+}
+
+/**
+ * 从 Windows agentapi.bat 内容中安全提取引号内的 `.exe` 可执行路径。
+ * 示例：`@echo off\r\n"C:\...\language_server.exe" agentapi %*`
+ * @param {string} batContent
+ * @returns {string}
+ */
+export function parseAgentApiBatExe(batContent) {
+  if (typeof batContent !== 'string' || !batContent) return '';
+  const m = /"([^"\r\n]+\.exe)"/i.exec(batContent);
+  if (!m || !m[1]) return '';
+  const exe = m[1].trim();
+  if (!exe || exe.includes('\0')) return '';
+  return exe;
+}
+
+/**
+ * 安全解析原生 `agentapi` 命令与前缀参数（绝不经过 cmd.exe 或 shell: true）：
+ * 1. 优先读取 `env.ANTIGRAVITY_AGENTAPI_EXE` -> `{ exe, prefixArgs: ['agentapi'] }`
+ * 2. Windows 回退检查 `<appDataDir>/bin/agentapi.bat`，解析引号内 `.exe` -> `{ exe, prefixArgs: ['agentapi'] }`
+ * 3. POSIX 回退检查 `<appDataDir>/bin/agentapi` -> `{ exe, prefixArgs: [] }`
+ * @param {object} [opts]
+ * @returns {{ exe: string, prefixArgs: string[], source: string, batPath?: string } | null}
+ */
+export function resolveAgentApiCommand(opts = {}) {
+  const env = opts.env || process.env;
+  const appDataDirs = Array.isArray(opts.appDataDirs) ? opts.appDataDirs : [];
+  const fsExists = typeof opts.fsExists === 'function' ? opts.fsExists : fs.existsSync;
+  const fsReadFile = typeof opts.fsReadFile === 'function' ? opts.fsReadFile : fs.readFileSync;
+  const platform = opts.platform || process.platform;
+
+  const envExe = typeof env?.ANTIGRAVITY_AGENTAPI_EXE === 'string' ? env.ANTIGRAVITY_AGENTAPI_EXE.trim() : '';
+  if (envExe && !envExe.includes('\0')) {
+    return { exe: envExe, prefixArgs: ['agentapi'], source: 'env' };
+  }
+
+  for (const dir of appDataDirs) {
+    if (!dir || typeof dir !== 'string') continue;
+    const dirPathMod =
+      platform === 'win32' && (process.platform === 'win32' || /^[A-Za-z]:[\\/]/.test(dir) || dir.includes('\\'))
+        ? path.win32
+        : path.posix;
+    if (platform === 'win32') {
+      const batPath = dirPathMod.join(dir, 'bin', 'agentapi.bat');
+      try {
+        if (!fsExists(batPath)) continue;
+        const content = fsReadFile(batPath, 'utf8');
+        const exe = parseAgentApiBatExe(content);
+        if (exe) {
+          return { exe, prefixArgs: ['agentapi'], source: 'agentapi.bat', batPath };
+        }
+      } catch {
+        continue;
+      }
+    } else {
+      const binPath = dirPathMod.join(dir, 'bin', 'agentapi');
+      try {
+        if (fsExists(binPath)) {
+          return { exe: binPath, prefixArgs: [], source: 'agentapi-bin' };
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * 以 `shell: false` 与 `windowsHide: true` 拉起原生 `agentapi` 子进程。
+ * @param {string[]} subArgs
+ * @param {object} [opts]
+ */
+export function spawnAgentApi(subArgs, opts = {}) {
+  const cmd = resolveAgentApiCommand(opts);
+  if (!cmd) {
+    const err = new Error('agentapi binary unavailable');
+    err.code = 'AGENTAPI_UNAVAILABLE';
+    throw err;
+  }
+  const spawnFn = typeof opts.spawnFn === 'function' ? opts.spawnFn : spawnChild;
+  const env = opts.env || process.env;
+  const finalArgs = [...cmd.prefixArgs, ...(Array.isArray(subArgs) ? subArgs : [])];
+  return spawnFn(cmd.exe, finalArgs, {
+    shell: false,
+    windowsHide: true,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+/**
+ * 执行一次 `agentapi` 子命令并带超时与输出长度上限保护。
+ * @param {string[]} subArgs
+ * @param {object} [opts]
+ * @returns {Promise<{ ok: boolean, code: number | null, stdout: string, stderr: string, reason?: string }>}
+ */
+export function runAgentApiCommand(subArgs, opts = {}) {
+  const timeoutMs = Math.max(500, Number(opts.timeoutMs) || DEFAULT_AGENTAPI_TIMEOUT_MS);
+  const env = opts.env || process.env;
+
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnAgentApi(subArgs, opts);
+    } catch (err) {
+      resolve({
+        ok: false,
+        code: null,
+        stdout: '',
+        stderr: '',
+        reason: redactSensitiveText(err?.message || 'agentapi_unavailable', env),
+      });
+      return;
+    }
+
+    if (!child || typeof child.once !== 'function') {
+      resolve({
+        ok: false,
+        code: null,
+        stdout: '',
+        stderr: '',
+        reason: 'agentapi_invalid_child_process',
+      });
+      return;
+    }
+
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        if (child.exitCode === null && child.signalCode === null && !child.killed) {
+          child.kill();
+        }
+      } catch {}
+      finish({
+        ok: false,
+        code: null,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: redactSensitiveText(Buffer.concat(stderrChunks).toString('utf8'), env),
+        reason: `agentapi timed out after ${timeoutMs}ms`,
+      });
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout?.on('data', (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (stdoutBytes < MAX_AGENTAPI_OUTPUT_BYTES) {
+        const take = buf.subarray(0, MAX_AGENTAPI_OUTPUT_BYTES - stdoutBytes);
+        stdoutChunks.push(take);
+        stdoutBytes += take.length;
+      }
+    });
+    child.stdout?.on('error', () => {});
+
+    child.stderr?.on('data', (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (stderrBytes < MAX_AGENTAPI_OUTPUT_BYTES) {
+        const take = buf.subarray(0, MAX_AGENTAPI_OUTPUT_BYTES - stderrBytes);
+        stderrChunks.push(take);
+        stderrBytes += take.length;
+      }
+    });
+    child.stderr?.on('error', () => {});
+
+    child.once('error', (err) => {
+      finish({
+        ok: false,
+        code: null,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: redactSensitiveText(Buffer.concat(stderrChunks).toString('utf8'), env),
+        reason: redactSensitiveText(err?.message || 'agentapi_spawn_error', env),
+      });
+    });
+
+    child.once('close', (code) => {
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = redactSensitiveText(Buffer.concat(stderrChunks).toString('utf8'), env);
+      if (code === 0) {
+        finish({ ok: true, code: 0, stdout, stderr });
+      } else {
+        const detail = stderr.trim() || `exit code ${code}`;
+        finish({ ok: false, code, stdout, stderr, reason: redactSensitiveText(detail, env) });
+      }
+    });
+  });
+}
+
+function extractUserInputText(rawContent) {
+  let text = String(rawContent || '');
+  const reqMatch = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(text);
+  if (reqMatch) {
+    text = reqMatch[1];
+  }
+  text = text.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '');
+  return text.trim();
+}
+
+function extractAgentApiMessageText(rawContent) {
+  const raw = String(rawContent || '');
+  if (!raw.includes('[Message]') || !raw.includes('content=')) return '';
+  if (/\[Message\][^\r\n]*\bsender=system\b/i.test(raw)) return '';
+  const idx = raw.indexOf('content=');
+  let body = raw.slice(idx + 'content='.length);
+  const endIdx = body.indexOf('</SYSTEM_MESSAGE>');
+  if (endIdx !== -1) {
+    body = body.slice(0, endIdx);
+  }
+  body = body.trim();
+  if (!body) return '';
+  if (/^\[(?:swarm|quota)\]/i.test(body) || body.startsWith('Task id "')) return '';
+  return body;
+}
+
+function truncateToolSummary(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return '';
+  if (text.length <= TOOL_SUMMARY_MAX_CHARS) return text;
+  return `${text.slice(0, TOOL_SUMMARY_MAX_CHARS - 3)}...`;
+}
+
+/**
+ * 解析单行 `transcript.jsonl` 对象，返回标准化条目或 `null`（忽略噪声行）。
+ * @param {any} row
+ * @param {number} [fallbackStepIndex]
+ * @returns {object | null}
+ */
+export function normalizeTranscriptRow(row, fallbackStepIndex = 0) {
+  if (!row || typeof row !== 'object') return null;
+
+  const source = String(row.source || '').toUpperCase();
+  const type = String(row.type || '').toUpperCase();
+  const rawStep = row.step_index ?? row.stepIndex;
+  const stepIndex = Number.isFinite(Number(rawStep)) ? Math.trunc(Number(rawStep)) : fallbackStepIndex;
+  const createdAt = row.created_at || row.createdAt || null;
+
+  // 忽略 SYSTEM_SDK（如 SessionStart hook）
+  if (source === 'SYSTEM_SDK') {
+    return null;
+  }
+
+  // 1. USER_EXPLICIT + USER_INPUT
+  if (source === 'USER_EXPLICIT' && type === 'USER_INPUT') {
+    const text = extractUserInputText(row.content);
+    if (!text) return null;
+    return {
+      stepIndex,
+      role: 'user',
+      kind: 'text',
+      text,
+      createdAt,
+    };
+  }
+
+  // 2. SYSTEM + SYSTEM_MESSAGE（仅保留 agentapi send-message 投递的续聊消息）
+  if (source === 'SYSTEM' && type === 'SYSTEM_MESSAGE') {
+    const text = extractAgentApiMessageText(row.content);
+    if (!text) return null;
+    return {
+      stepIndex,
+      role: 'user',
+      kind: 'text',
+      text,
+      source: 'agentapi',
+      createdAt,
+    };
+  }
+
+function extractAskQuestionsFromToolCalls(toolCalls) {
+  if (!Array.isArray(toolCalls) || toolCalls.length === 0) return [];
+  const out = [];
+  for (const call of toolCalls) {
+    if (!call || typeof call !== 'object') continue;
+    if (String(call.name || '').toLowerCase() !== 'ask_question') continue;
+    const rawQuestions = call.args?.questions;
+    let parsedList = null;
+    if (Array.isArray(rawQuestions)) {
+      parsedList = rawQuestions;
+    } else if (typeof rawQuestions === 'string' && rawQuestions.trim()) {
+      try {
+        const val = JSON.parse(rawQuestions);
+        if (Array.isArray(val)) parsedList = val;
+      } catch {
+        // 忽略非法 JSON
+      }
+    }
+    if (!Array.isArray(parsedList)) continue;
+    for (const q of parsedList) {
+      if (!q || typeof q !== 'object') continue;
+      const question = String(q.question || '').trim();
+      const options = Array.isArray(q.options)
+        ? q.options.map((o) => String(o || '').trim()).filter(Boolean)
+        : [];
+      if (!question || options.length === 0) continue;
+      out.push({
+        question,
+        options,
+        multiSelect: Boolean(q.is_multi_select ?? q.multiSelect),
+      });
+    }
+  }
+  return out;
+}
+
+function extractStepsFromToolCalls(toolCalls) {
+  if (!Array.isArray(toolCalls) || toolCalls.length === 0) return [];
+  let latestSteps = [];
+  for (const call of toolCalls) {
+    if (!call || typeof call !== 'object') continue;
+    if (String(call.name || '').toLowerCase() !== 'update_steps') continue;
+    const rawSteps = call.args?.steps;
+    let parsedList = null;
+    if (Array.isArray(rawSteps)) {
+      parsedList = rawSteps;
+    } else if (typeof rawSteps === 'string' && rawSteps.trim()) {
+      try {
+        const val = JSON.parse(rawSteps);
+        if (Array.isArray(val)) parsedList = val;
+      } catch {
+        // 忽略非法 JSON
+      }
+    }
+    if (!Array.isArray(parsedList)) continue;
+    const normalized = [];
+    for (const item of parsedList) {
+      if (!item || typeof item !== 'object') continue;
+      const title = String(item.title || '').trim();
+      if (!title) continue;
+      const rawStatus = String(item.status || 'pending').trim().toLowerCase();
+      const status = ['pending', 'in_progress', 'done', 'skipped', 'failed'].includes(rawStatus)
+        ? rawStatus
+        : 'pending';
+      normalized.push({ title, status });
+    }
+    if (normalized.length > 0) {
+      latestSteps = normalized;
+    }
+  }
+  return latestSteps;
+}
+
+  // 3. MODEL + PLANNER_RESPONSE
+  if (source === 'MODEL' && type === 'PLANNER_RESPONSE') {
+    const content = typeof row.content === 'string' ? row.content.trim() : '';
+    const askQuestions = extractAskQuestionsFromToolCalls(row.tool_calls);
+    const steps = extractStepsFromToolCalls(row.tool_calls);
+    if (!content && askQuestions.length === 0 && steps.length === 0) return null;
+    const entry = {
+      stepIndex,
+      role: 'assistant',
+      kind: 'text',
+      text: content,
+      model: typeof row.model === 'string' && row.model ? row.model : null,
+      inputTokens: Number.isFinite(Number(row.input_tokens)) ? Number(row.input_tokens) : 0,
+      outputTokens: Number.isFinite(Number(row.output_tokens)) ? Number(row.output_tokens) : 0,
+      cacheReadTokens: Number.isFinite(Number(row.cache_read_tokens)) ? Number(row.cache_read_tokens) : 0,
+      createdAt,
+    };
+    if (askQuestions.length > 0) {
+      entry.askQuestions = askQuestions;
+    }
+    if (steps.length > 0) {
+      entry.steps = steps;
+    }
+    return entry;
+  }
+
+  // 4. MODEL + GENERIC（工具执行摘要）
+  if (source === 'MODEL' && type === 'GENERIC') {
+    const rawStr = String(row.content || '');
+    const cleanedBody = rawStr
+      .split(/\r?\n/)
+      .filter((line) => !/^\s*(?:Created|Completed)\s+At\s*:/i.test(line))
+      .join('\n')
+      .trim();
+    if (/^ok$/i.test(cleanedBody)) {
+      return null;
+    }
+    const summary = truncateToolSummary(rawStr);
+    if (!summary) return null;
+    return {
+      stepIndex,
+      role: 'assistant',
+      kind: 'tool',
+      status: typeof row.status === 'string' && row.status ? row.status : null,
+      text: summary,
+      createdAt,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * 解析完整或增量 `transcript.jsonl` 文本行数组。
+ * @param {string} rawText
+ * @param {number} [startLineIndex]
+ * @returns {{ entries: object[], lastStepIndex: number }}
+ */
+export function parseTranscriptText(rawText, startLineIndex = 0) {
+  const lines = String(rawText || '').split(/\r?\n/);
+  const entries = [];
+  let lastStepIndex = -1;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const entry = normalizeTranscriptRow(row, startLineIndex + i);
+    if (!entry) continue;
+    entries.push(entry);
+    if (entry.stepIndex > lastStepIndex) {
+      lastStepIndex = entry.stepIndex;
+    }
+  }
+
+  return { entries, lastStepIndex };
+}
+
+/**
+ * 解析 `new-conversation` stdout JSON 中的 `conversationId`。
+ * @param {string} stdout
+ * @returns {string}
+ */
+export function extractNewConversationIdFromOutput(stdout) {
+  const raw = String(stdout || '').trim();
+  if (!raw) return '';
+
+  const tryExtract = (obj) => {
+    const cid =
+      obj?.response?.newConversation?.conversationId ||
+      obj?.newConversation?.conversationId ||
+      obj?.response?.conversationId ||
+      obj?.conversationId ||
+      obj?.id ||
+      '';
+    return typeof cid === 'string' ? cid.trim() : '';
+  };
+
+  try {
+    const cid = tryExtract(JSON.parse(raw));
+    if (cid) return cid;
+  } catch {}
+
+  const lines = raw.split(/\r?\n/).reverse();
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    try {
+      const cid = tryExtract(JSON.parse(trimmed));
+      if (cid) return cid;
+    } catch {}
+  }
+
+  const firstBrace = raw.indexOf('{');
+  const lastBrace = raw.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    try {
+      const cid = tryExtract(JSON.parse(raw.slice(firstBrace, lastBrace + 1)));
+      if (cid) return cid;
+    } catch {}
+  }
+
+  return '';
+}
+
+function normalizeLsBaseUrl(rawAddress) {
+  const raw = String(rawAddress || '').trim();
+  if (!raw) return '';
+  if (/^https?:\/\//i.test(raw)) {
+    return raw.replace(/\/+$/, '');
+  }
+  return `http://${raw.replace(/\/+$/, '')}`;
+}
+
+function sanitizeTitleForFlag(rawTitle) {
+  const cleaned = String(rawTitle || '')
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  return Array.from(cleaned).slice(0, MAX_TITLE_CHARS).join('').trim();
+}
+
+function normalizeWorkspacePathKey(rawPath, platform = process.platform) {
+  let norm = String(rawPath || '').trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (!norm) return '';
+  if (norm.length > 1 && !/^[a-zA-Z]:\/$/.test(norm)) {
+    norm = norm.replace(/\/+$/, '');
+  }
+  if (/^[a-zA-Z]:\//.test(norm) || platform === 'win32') {
+    return norm.toLowerCase();
+  }
+  return norm;
+}
+
+function validateAndResolveWorkspacePath(rawFolderPath, { platform = process.platform, fsStat = fs.statSync } = {}) {
+  if (typeof rawFolderPath !== 'string') {
+    return { ok: false, status: 400, error: '目录路径不能为空' };
+  }
+  const trimmed = rawFolderPath.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    return { ok: false, status: 400, error: '目录路径包含非法字符' };
+  }
+  if (/^[\\/]{2}/.test(trimmed)) {
+    return { ok: false, status: 400, error: '不支持 UNC 网络路径' };
+  }
+
+  let resolved = '';
+  if (platform === 'win32') {
+    if (!/^[a-zA-Z]:[\\/]/.test(trimmed) || !path.win32.isAbsolute(trimmed)) {
+      return { ok: false, status: 400, error: '工作区路径必须是绝对路径' };
+    }
+    resolved = path.win32.resolve(trimmed);
+    if (resolved.startsWith('\\\\') || !/^[a-zA-Z]:\\/.test(resolved)) {
+      return { ok: false, status: 400, error: '不支持 UNC 网络路径' };
+    }
+  } else {
+    if (!trimmed.startsWith('/') || !path.posix.isAbsolute(trimmed)) {
+      return { ok: false, status: 400, error: '工作区路径必须是绝对路径' };
+    }
+    resolved = path.posix.resolve(trimmed);
+  }
+
+  let st;
+  try {
+    st = fsStat(resolved);
+  } catch {
+    return { ok: false, status: 400, error: '目录不存在或不是有效文件夹' };
+  }
+  if (!st || !st.isDirectory()) {
+    return { ok: false, status: 400, error: '目录不存在或不是有效文件夹' };
+  }
+
+  return { ok: true, resolved };
+}
+
+function writeJsonAtomicSafe(filePath, content, { fsMkdir = fs.mkdirSync, fsWriteFile = fs.writeFileSync, fsRename = fs.renameSync, fsUnlink = fs.unlinkSync } = {}) {
+  const dir = path.dirname(filePath);
+  fsMkdir(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+  fsWriteFile(tmpPath, content, 'utf8');
+  try {
+    fsRename(tmpPath, filePath);
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES')) {
+      fsWriteFile(filePath, content, 'utf8');
+      try { fsUnlink(tmpPath); } catch {}
+      return;
+    }
+    try { fsUnlink(tmpPath); } catch {}
+    throw err;
+  }
+}
+
+function extractConversationIdFromRpc(data) {
+  if (!data || typeof data !== 'object') return '';
+  const cid =
+    data?.conversationId ||
+    data?.id ||
+    data?.conversation?.id ||
+    data?.conversation?.conversationId ||
+    data?.newConversation?.conversationId ||
+    data?.response?.conversationId ||
+    data?.response?.newConversation?.conversationId ||
+    '';
+  return typeof cid === 'string' ? cid.trim() : '';
+}
+
+/**
+ * 创建 L1 桌面原生会话直连服务。
+ * @param {object} [deps]
+ */
+export function createDesktopLiveService(deps = {}) {
+  const {
+    getAppDataDirs = null,
+    getCandidateAppDataDirs = null,
+    getActiveConversationId = null,
+    getLiveActivity = () => null,
+    projectsDir: injectedProjectsDir = null,
+    env: injectedEnv = null,
+    platform = process.platform,
+    fsExists = fs.existsSync,
+    fsReadFile = fs.readFileSync,
+    fsReaddir = fs.readdirSync,
+    fsWriteFile = fs.writeFileSync,
+    fsMkdir = fs.mkdirSync,
+    fsRename = fs.renameSync,
+    fsUnlink = fs.unlinkSync,
+    fsStat = fs.statSync,
+    fsWatch = fs.watch,
+    uuidFn = randomUUID,
+    spawnFn = spawnChild,
+    fetchImpl = null,
+    disableNetwork = false,
+    allowNetworkWhenDisabled = Boolean(fetchImpl || injectedEnv),
+    sendJson,
+    readJsonBody,
+    corsHeaders = {},
+    attachSseStream = null,
+    isStreamCapacityFull = () => false,
+    pollIntervalMs = DEFAULT_TRANSCRIPT_POLL_MS,
+    heartbeatMs = 20_000,
+    statusCacheTtlMs = DEFAULT_STATUS_CACHE_TTL_MS,
+    nowFn = () => Date.now(),
+  } = deps;
+
+  const getEnv = () => injectedEnv || process.env;
+  const getFetch = () => fetchImpl || globalThis.fetch;
+
+  /** @type {Set<() => void>} */
+  const activeStreamCleanups = new Set();
+  /** @type {Map<string, Set<(frame: string) => void>>} */
+  const livePreviewSubscribers = new Map();
+  let cachedStatusProbe = null;
+  let cachedStatusProbeAt = 0;
+  /** @type {Map<string, { open: boolean, title: string, messages: Array<{ role: string, text: string }>, streaming: boolean, updatedAt: string }>} */
+  const sideQuestionStates = new Map();
+  /** @type {Map<string, Array<{ id: string, text: string, createdAt: string }>>} */
+  const sideQuestionPendingSends = new Map();
+
+  /**
+   * 接收桌面端宿主注入器上报的当前会话「侧边栏快问（Side Question）」状态与消息列表，
+   * 并返回待桌面端执行的手机端续聊消息队列（零额外端口，复用同源 HTTP）。
+   */
+  function syncSideQuestionFromHost(payload) {
+    const conversationId = typeof payload?.conversationId === 'string' ? payload.conversationId.trim() : '';
+    if (!isValidConversationId(conversationId)) {
+      return { ok: false, error: 'invalid_conversation_id', pendingSends: [] };
+    }
+    const env = getEnv();
+    const open = Boolean(payload?.open);
+    const title = redactSensitiveText(
+      typeof payload?.title === 'string' ? payload.title.trim().slice(0, 80) : '支线快问',
+      env,
+    ) || '支线快问';
+    const rawMsgs = Array.isArray(payload?.messages) ? payload.messages : [];
+    const messages = rawMsgs
+      .slice(-60)
+      .map((m) => ({
+        role: m?.role === 'user' ? 'user' : 'assistant',
+        text: redactSensitiveText(typeof m?.text === 'string' ? m.text.slice(0, 12_000) : '', env).trim(),
+      }))
+      .filter((m) => m.text.length > 0);
+    const streaming = Boolean(payload?.streaming);
+    const updatedAt = nowFn();
+
+    sideQuestionStates.set(conversationId, { open, title, messages, streaming, updatedAt });
+    // 控制内存缓存上限
+    if (sideQuestionStates.size > 32) {
+      const oldestKey = sideQuestionStates.keys().next().value;
+      if (oldestKey) sideQuestionStates.delete(oldestKey);
+    }
+
+    const queued = sideQuestionPendingSends.get(conversationId) || [];
+    if (queued.length > 0) {
+      sideQuestionPendingSends.delete(conversationId);
+    }
+    return { ok: true, conversationId, pendingSends: queued };
+  }
+
+  /**
+   * 由 CDP 主窗口实时采集器注入的逐字流式预览分片，立即广播至当前对话所有已订阅的 L1 SSE 连接。
+   * @param {{ conversationId?: string, text?: string, thinking?: string, streaming?: boolean, seq?: number }} payload
+   */
+  function publishLivePreview(payload) {
+    const conversationId = typeof payload?.conversationId === 'string' ? payload.conversationId.trim() : '';
+    if (!isValidConversationId(conversationId)) {
+      return { ok: false, error: 'invalid_conversation_id', delivered: 0 };
+    }
+    const env = getEnv();
+    const rawText = typeof payload?.text === 'string' ? payload.text.slice(0, MAX_MESSAGE_BYTES) : '';
+    const rawThinking = typeof payload?.thinking === 'string' ? payload.thinking.slice(0, 16_384) : '';
+    const text = redactSensitiveText(rawText, env);
+    const thinking = redactSensitiveText(rawThinking, env);
+    const streaming = Boolean(payload?.streaming);
+    const rawSeq = Number(payload?.seq);
+    const seq = Number.isFinite(rawSeq) && rawSeq >= 0 ? Math.floor(rawSeq) : 0;
+
+    const subs = livePreviewSubscribers.get(conversationId);
+    if (!subs || subs.size === 0) {
+      return { ok: true, delivered: 0 };
+    }
+    const frame = `event: live_preview\ndata: ${JSON.stringify({
+      conversationId,
+      text,
+      thinking,
+      streaming,
+      seq,
+    })}\n\n`;
+    let delivered = 0;
+    for (const sendFn of Array.from(subs)) {
+      try {
+        sendFn(frame);
+        delivered += 1;
+      } catch {}
+    }
+    return { ok: true, delivered };
+  }
+
+  function resolveProjectsDir() {
+    if (typeof injectedProjectsDir === 'string' && injectedProjectsDir.trim()) {
+      return path.resolve(injectedProjectsDir.trim());
+    }
+    const env = getEnv();
+    const geminiDir = typeof env?.ANTIGRAVITY_GEMINI_DIR === 'string' && env.ANTIGRAVITY_GEMINI_DIR.trim()
+      ? env.ANTIGRAVITY_GEMINI_DIR.trim()
+      : path.join(os.homedir(), '.gemini');
+    return path.join(geminiDir, 'config', 'projects');
+  }
+
+  function scanProjects() {
+    const dir = resolveProjectsDir();
+    const list = [];
+    const byId = new Map();
+    if (!dir || !fsExists(dir)) {
+      return { dir, list, byId };
+    }
+    let entries = [];
+    try {
+      entries = fsReaddir(dir, { withFileTypes: true });
+    } catch {
+      return { dir, list, byId };
+    }
+    for (const ent of entries) {
+      const fileName = typeof ent === 'string' ? ent : ent?.name;
+      if (!fileName || fileName.startsWith('.') || !fileName.endsWith('.json')) continue;
+      if (typeof ent !== 'string' && typeof ent?.isFile === 'function' && !ent.isFile()) continue;
+      const fullPath = path.join(dir, fileName);
+      let data;
+      try {
+        data = JSON.parse(fsReadFile(fullPath, 'utf8'));
+      } catch {
+        continue;
+      }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) continue;
+      const id = typeof data.id === 'string' && data.id.trim()
+        ? data.id.trim()
+        : path.basename(fileName, '.json');
+      if (!id) continue;
+      const rawFolderUri = data?.projectResources?.resources?.[0]?.folderUri;
+      const folderUri = typeof rawFolderUri === 'string' && rawFolderUri.trim() ? rawFolderUri.trim() : null;
+      const folderPath = folderUri ? (fileUriToReadablePath(folderUri) || null) : null;
+      const name = typeof data.name === 'string' && data.name.trim() ? data.name.trim() : id;
+      const builtin = BUILTIN_PROJECT_IDS.has(id);
+      const item = {
+        id,
+        name,
+        folderPath,
+        folderUri,
+        builtin,
+      };
+      list.push(item);
+      byId.set(id, item);
+    }
+    return { dir, list, byId };
+  }
+
+  function resolveCandidateAppDataDirs() {
+    if (typeof getCandidateAppDataDirs === 'function') {
+      const list = getCandidateAppDataDirs();
+      if (Array.isArray(list)) return list.filter(Boolean);
+    }
+    if (typeof getAppDataDirs === 'function') {
+      const list = getAppDataDirs();
+      if (Array.isArray(list) && list.length > 0) return list.filter(Boolean);
+    }
+    const env = getEnv();
+    const fromEnvDir = typeof env?.ANTIGRAVITY_APP_DATA_DIR === 'string' ? env.ANTIGRAVITY_APP_DATA_DIR.trim() : '';
+    if (fromEnvDir) return [path.resolve(fromEnvDir)];
+    const envExec = typeof env?.ANTIGRAVITY_EXECUTABLE_DATA_DIR === 'string' ? env.ANTIGRAVITY_EXECUTABLE_DATA_DIR.trim() : '';
+    if (envExec) {
+      for (let d = path.resolve(envExec); d !== path.dirname(d); d = path.dirname(d)) {
+        if (path.basename(d) === 'sidecar_data') {
+          return [path.dirname(d)];
+        }
+      }
+    }
+    const defaultDir = path.join(os.homedir(), '.gemini', 'antigravity');
+    if (fsExists(defaultDir)) return [defaultDir];
+    return [];
+  }
+
+  function resolveBrainAppDataDirs() {
+    if (typeof getAppDataDirs === 'function') {
+      const list = getAppDataDirs();
+      if (Array.isArray(list) && list.length > 0) return list.filter(Boolean);
+    }
+    return resolveCandidateAppDataDirs().filter((dir) => {
+      try {
+        return fsExists(path.join(dir, 'brain'));
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  function resolvePrimaryAppDataDir(candidates, brainDirs) {
+    if (brainDirs.length > 0) return brainDirs[0];
+    if (candidates.length > 0) return candidates[0];
+    return null;
+  }
+
+  function resolveActiveConversationId() {
+    if (typeof getActiveConversationId === 'function') {
+      const direct = String(getActiveConversationId() || '').trim();
+      if (direct) return direct;
+    }
+    try {
+      const live = getLiveActivity();
+      const liveId = String(live?.conversationId || '').trim();
+      if (liveId) return liveId;
+    } catch {}
+    const env = getEnv();
+    const envCid = String(env?.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+    return envCid || null;
+  }
+
+  function resolveTranscriptPath(conversationId) {
+    if (!isValidConversationId(conversationId)) return '';
+    const dirs = resolveBrainAppDataDirs();
+    for (const appDir of dirs) {
+      const brainRoot = path.resolve(appDir, 'brain');
+      const logPath = path.resolve(brainRoot, conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+      if (!logPath.startsWith(brainRoot + path.sep)) continue;
+      try {
+        if (fsExists(logPath)) return logPath;
+      } catch {}
+    }
+    return '';
+  }
+
+  function resolveExpectedTranscriptPath(conversationId) {
+    const existing = resolveTranscriptPath(conversationId);
+    if (existing) return existing;
+    const dirs = resolveBrainAppDataDirs();
+    if (!dirs.length || !isValidConversationId(conversationId)) return '';
+    const brainRoot = path.resolve(dirs[0], 'brain');
+    const candidate = path.resolve(brainRoot, conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+    return candidate.startsWith(brainRoot + path.sep) ? candidate : '';
+  }
+
+  async function callConversationService(methodName, bodyObj, timeoutMs = DEFAULT_CONVERSATION_SERVICE_TIMEOUT_MS) {
+    const env = getEnv();
+    const baseUrl = normalizeLsBaseUrl(env?.ANTIGRAVITY_LS_ADDRESS);
+    const csrfToken = typeof env?.ANTIGRAVITY_CSRF_TOKEN === 'string' ? env.ANTIGRAVITY_CSRF_TOKEN.trim() : '';
+
+    if (!baseUrl || !csrfToken) {
+      return { ok: false, reason: 'conversation_service_unconfigured' };
+    }
+    if (disableNetwork && !allowNetworkWhenDisabled) {
+      return { ok: false, reason: 'conversation_service_network_disabled' };
+    }
+    const fetchFn = getFetch();
+    if (typeof fetchFn !== 'function') {
+      return { ok: false, reason: 'fetch_unavailable' };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      try { controller.abort(new Error(`timeout after ${timeoutMs}ms`)); } catch {}
+    }, Math.max(200, timeoutMs));
+    timer.unref?.();
+
+    try {
+      const resp = await fetchFn(`${baseUrl}/product.v1.ConversationService/${methodName}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': csrfToken,
+        },
+        body: JSON.stringify(bodyObj ?? {}),
+        signal: controller.signal,
+      });
+      if (!resp || !resp.ok) {
+        const statusCode = resp?.status ?? 0;
+        return {
+          ok: false,
+          reason: redactSensitiveText(`conversation_service_http_${statusCode}`, env),
+        };
+      }
+      const data = await resp.json();
+      return { ok: true, data };
+    } catch (err) {
+      const rawMsg = err?.name === 'AbortError'
+        ? `conversation_service_timeout_${timeoutMs}ms`
+        : (err?.message || 'conversation_service_unreachable');
+      return {
+        ok: false,
+        reason: redactSensitiveText(rawMsg, env),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function fetchConversationRunState(conversationId) {
+    const res = await callConversationService('GetConversation', { conversationId }, DEFAULT_CONVERSATION_SERVICE_TIMEOUT_MS);
+    if (!res.ok || !res.data || typeof res.data !== 'object') {
+      return 'RUN_STATE_IDLE';
+    }
+    const rs =
+      res.data?.state?.runState ||
+      res.data?.runState ||
+      res.data?.conversation?.state?.runState ||
+      res.data?.conversation?.runState ||
+      '';
+    return typeof rs === 'string' && rs ? rs : 'RUN_STATE_IDLE';
+  }
+
+  async function probeCapabilities(opts = {}) {
+    const timeoutMs = Number(opts.timeoutMs) || DEFAULT_CAPABILITIES_PROBE_TIMEOUT_MS;
+    const env = getEnv();
+    const candidates = resolveCandidateAppDataDirs();
+    const brainDirs = resolveBrainAppDataDirs();
+    const appDataDir = resolvePrimaryAppDataDir(candidates, brainDirs);
+    const brainDirExists = brainDirs.length > 0;
+    const cmd = resolveAgentApiCommand({
+      env,
+      appDataDirs: candidates,
+      fsExists,
+      fsReadFile,
+      platform,
+    });
+    const hasAgentApi = Boolean(cmd);
+
+    const lsProbe = await callConversationService(
+      'ListConversations',
+      { pageSize: 1, includeArchived: false },
+      timeoutMs,
+    );
+    const hasConversationService = Boolean(lsProbe.ok);
+    const available = Boolean(hasAgentApi && hasConversationService && brainDirExists);
+    const activeConversationId = resolveActiveConversationId();
+
+    let reason = null;
+    if (!available) {
+      if (!hasAgentApi) reason = 'agentapi_unavailable';
+      else if (!hasConversationService) reason = lsProbe.reason || 'conversation_service_unavailable';
+      else if (!brainDirExists) reason = 'brain_dir_missing';
+    }
+
+    const result = {
+      ok: true,
+      available,
+      reason,
+      mode: available ? 'desktop-live' : 'acp-fallback',
+      hasAgentApi,
+      hasConversationService,
+      activeConversationId,
+      appDataDir,
+    };
+
+    cachedStatusProbe = {
+      available: result.available,
+      mode: result.mode,
+      activeConversationId: result.activeConversationId,
+      reason: result.reason,
+    };
+    cachedStatusProbeAt = nowFn();
+    return result;
+  }
+
+  async function getStatusSummary() {
+    const now = nowFn();
+    if (cachedStatusProbe && now - cachedStatusProbeAt < statusCacheTtlMs) {
+      return {
+        ...cachedStatusProbe,
+        activeConversationId: resolveActiveConversationId() || cachedStatusProbe.activeConversationId,
+      };
+    }
+
+    const env = getEnv();
+    const candidates = resolveCandidateAppDataDirs();
+    const brainDirs = resolveBrainAppDataDirs();
+    const brainDirExists = brainDirs.length > 0;
+    const cmd = resolveAgentApiCommand({
+      env,
+      appDataDirs: candidates,
+      fsExists,
+      fsReadFile,
+      platform,
+    });
+    const hasAgentApi = Boolean(cmd);
+    const activeConversationId = resolveActiveConversationId();
+
+    // 快速无阻塞短路：本地前提未满足或显式禁用外探时无需等网络超时
+    if (!hasAgentApi) {
+      return { available: false, mode: 'acp-fallback', activeConversationId, reason: 'agentapi_unavailable' };
+    }
+    if (!brainDirExists) {
+      return { available: false, mode: 'acp-fallback', activeConversationId, reason: 'brain_dir_missing' };
+    }
+    if (disableNetwork && !allowNetworkWhenDisabled) {
+      return { available: false, mode: 'acp-fallback', activeConversationId, reason: 'conversation_service_network_disabled' };
+    }
+
+    const cap = await probeCapabilities({ timeoutMs: 1_500 });
+    return {
+      available: cap.available,
+      mode: cap.mode,
+      activeConversationId: cap.activeConversationId,
+      reason: cap.reason,
+    };
+  }
+
+  function redactTranscriptEntries(entries) {
+    const env = getEnv();
+    return entries.map((entry) => (
+      entry && typeof entry.text === 'string'
+        ? { ...entry, text: redactSensitiveText(entry.text, env) }
+        : entry
+    ));
+  }
+
+  function readTranscriptSnapshot(conversationId, afterStep = -1, limit = 120) {
+    const logPath = resolveTranscriptPath(conversationId);
+    if (!logPath) {
+      return { exists: false, entries: [], lastStepIndex: -1, totalEntries: 0 };
+    }
+    let content = '';
+    try {
+      content = fsReadFile(logPath, 'utf8');
+    } catch {
+      return { exists: false, entries: [], lastStepIndex: -1, totalEntries: 0 };
+    }
+    const { entries, lastStepIndex } = parseTranscriptText(content);
+    let activeModel = null;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (typeof entries[i]?.model === 'string' && entries[i].model.trim()) {
+        activeModel = entries[i].model.trim();
+        break;
+      }
+    }
+    const totalEntries = entries.length;
+    let filtered = entries.filter((e) => e.stepIndex > afterStep);
+    if (afterStep < 0) {
+      if (filtered.length > limit) {
+        filtered = filtered.slice(-limit);
+      }
+    } else if (filtered.length > limit) {
+      filtered = filtered.slice(0, limit);
+    }
+    return {
+      exists: true,
+      entries: redactTranscriptEntries(filtered),
+      lastStepIndex,
+      totalEntries,
+      activeModel,
+    };
+  }
+
+  function handleTranscriptStream(req, res, conversationId, afterStep, context = {}) {
+    let cleanupRef = () => {};
+    if (typeof attachSseStream === 'function') {
+      // 由 mobileBridge 在写入响应头前先完成并发池淘汰保护
+      attachSseStream(res, context.deviceId || 'desktop-live', () => cleanupRef());
+    } else if (isStreamCapacityFull()) {
+      sendJson(res, 429, { ok: false, error: 'Too many active mobile SSE streams' });
+      return;
+    }
+
+    res.writeHead(200, {
+      ...corsHeaders,
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    let closed = false;
+    let watcher = null;
+    let pollTimer = null;
+    let heartbeatTimer = null;
+    let checking = false;
+    let runStateInFlight = false;
+    let watchedTargetPath = '';
+    let byteOffset = 0;
+    let lineRemainder = '';
+    let lastSentStep = afterStep;
+    let lastRunState = null;
+    let utf8Decoder = new StringDecoder('utf8');
+
+    const writeFrame = (chunk) => {
+      if (closed || res.destroyed || res.writableEnded) return;
+      try {
+        res.write(chunk);
+      } catch {
+        cleanup();
+      }
+    };
+
+    const closeWatcher = () => {
+      if (watcher) {
+        try { watcher.close(); } catch {}
+        watcher = null;
+        watchedTargetPath = '';
+      }
+    };
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      activeStreamCleanups.delete(cleanup);
+      const subs = livePreviewSubscribers.get(conversationId);
+      if (subs) {
+        subs.delete(writeFrame);
+        if (subs.size === 0) {
+          livePreviewSubscribers.delete(conversationId);
+        }
+      }
+      closeWatcher();
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      try { req.off?.('close', cleanup); } catch {}
+      try { res.off?.('close', cleanup); } catch {}
+      try { res.off?.('error', cleanup); } catch {}
+      try {
+        if (!res.destroyed && !res.writableEnded) {
+          res.end();
+        }
+      } catch {}
+    };
+
+    cleanupRef = cleanup;
+    activeStreamCleanups.add(cleanup);
+    let convSubs = livePreviewSubscribers.get(conversationId);
+    if (!convSubs) {
+      convSubs = new Set();
+      livePreviewSubscribers.set(conversationId, convSubs);
+    }
+    convSubs.add(writeFrame);
+
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+
+    const ensureWatcher = () => {
+      if (closed) return;
+      const logPath = resolveExpectedTranscriptPath(conversationId);
+      if (!logPath) return;
+      const target = fsExists(logPath) ? logPath : path.dirname(logPath);
+      if (watcher && watchedTargetPath === target) return;
+      if (!fsExists(target)) return;
+      closeWatcher();
+      try {
+        watcher = fsWatch(target, { persistent: false }, () => {
+          void checkForUpdates();
+        });
+        watcher.on?.('error', () => {
+          closeWatcher();
+        });
+        watchedTargetPath = target;
+      } catch {
+        closeWatcher();
+      }
+    };
+
+    const readDeltaEntries = () => {
+      const logPath = resolveTranscriptPath(conversationId);
+      if (!logPath) return [];
+      let st;
+      try {
+        st = fsStat(logPath);
+      } catch {
+        return [];
+      }
+      if (!st.isFile()) return [];
+
+      if (st.size < byteOffset) {
+        byteOffset = 0;
+        lineRemainder = '';
+        utf8Decoder = new StringDecoder('utf8');
+      }
+      if (st.size === byteOffset) {
+        return [];
+      }
+
+      const len = st.size - byteOffset;
+      const buf = Buffer.allocUnsafe(len);
+      let fd;
+      let totalRead = 0;
+      try {
+        fd = fs.openSync(logPath, 'r');
+        while (totalRead < len) {
+          const n = fs.readSync(fd, buf, totalRead, len - totalRead, byteOffset + totalRead);
+          if (n <= 0) break;
+          totalRead += n;
+        }
+      } catch {
+        return [];
+      } finally {
+        if (fd !== undefined) {
+          try { fs.closeSync(fd); } catch {}
+        }
+      }
+      if (totalRead <= 0) return [];
+      byteOffset += totalRead;
+
+      const textChunk = lineRemainder + utf8Decoder.write(buf.subarray(0, totalRead));
+      const parts = textChunk.split(/\r?\n/);
+      lineRemainder = parts.pop() || '';
+      if (!parts.length) return [];
+
+      const { entries } = parseTranscriptText(parts.join('\n'));
+      const delta = [];
+      for (const entry of entries) {
+        if (entry.stepIndex > lastSentStep) {
+          lastSentStep = entry.stepIndex;
+          delta.push(entry);
+        }
+      }
+      return redactTranscriptEntries(delta);
+    };
+
+    const checkForUpdates = async () => {
+      if (closed || checking) return;
+      checking = true;
+      try {
+        ensureWatcher();
+        const delta = readDeltaEntries();
+        const env = getEnv();
+        const hasLs = Boolean(normalizeLsBaseUrl(env?.ANTIGRAVITY_LS_ADDRESS) && env?.ANTIGRAVITY_CSRF_TOKEN);
+        if (delta.length > 0) {
+          const immediateRunState = lastRunState || 'RUN_STATE_RUNNING';
+          lastRunState = immediateRunState;
+          writeFrame(
+            `event: transcript_delta\ndata: ${JSON.stringify({
+              conversationId,
+              entries: delta,
+              lastStepIndex: lastSentStep,
+              runState: immediateRunState,
+            })}\n\n`,
+          );
+          if (hasLs && !runStateInFlight) {
+            runStateInFlight = true;
+            void fetchConversationRunState(conversationId)
+              .then((actualRunState) => {
+                if (closed) return;
+                if (actualRunState !== lastRunState) {
+                  lastRunState = actualRunState;
+                  writeFrame(
+                    `event: run_state\ndata: ${JSON.stringify({
+                      conversationId,
+                      runState: actualRunState,
+                    })}\n\n`,
+                  );
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                runStateInFlight = false;
+              });
+          }
+        } else if (hasLs) {
+          const runState = await fetchConversationRunState(conversationId);
+          if (closed) return;
+          if (lastRunState === null) {
+            lastRunState = runState;
+            if (runState !== 'RUN_STATE_IDLE') {
+              writeFrame(
+                `event: run_state\ndata: ${JSON.stringify({
+                  conversationId,
+                  runState,
+                })}\n\n`,
+              );
+            }
+          } else if (runState !== lastRunState) {
+            lastRunState = runState;
+            writeFrame(
+              `event: run_state\ndata: ${JSON.stringify({
+                conversationId,
+                runState,
+              })}\n\n`,
+            );
+          }
+        }
+      } finally {
+        checking = false;
+      }
+    };
+
+    writeFrame(
+      `event: ready\ndata: ${JSON.stringify({
+        ok: true,
+        conversationId,
+        afterStep,
+        lastStepIndex: lastSentStep,
+      })}\n\n`,
+    );
+
+    ensureWatcher();
+    void checkForUpdates();
+
+    pollTimer = setInterval(() => {
+      void checkForUpdates();
+    }, Math.max(100, Number(pollIntervalMs) || DEFAULT_TRANSCRIPT_POLL_MS));
+    pollTimer.unref?.();
+
+    // 当未通过 mobileBridge 公共心跳管理时，自带 20s 心跳注释保护
+    if (typeof attachSseStream !== 'function') {
+      heartbeatTimer = setInterval(() => {
+        writeFrame(': ping\n\n');
+      }, Math.max(1_000, Number(heartbeatMs) || 20_000));
+      heartbeatTimer.unref?.();
+    }
+  }
+
+  /**
+   * 处理 `/api/mobile/desktop/*` 6 个已鉴权端点。
+   * @param {import('node:http').IncomingMessage} req
+   * @param {import('node:http').ServerResponse} res
+   * @param {URL} urlObj
+   * @returns {Promise<boolean>}
+   */
+  async function handleDesktopRequest(req, res, urlObj, context = {}) {
+    const pathname = urlObj.pathname;
+    if (!pathname.startsWith('/api/mobile/desktop/')) {
+      return false;
+    }
+
+    // 1. GET /api/mobile/desktop/capabilities
+    if (req.method === 'GET' && pathname === '/api/mobile/desktop/capabilities') {
+      const caps = await probeCapabilities();
+      sendJson(res, 200, caps);
+      return true;
+    }
+
+    // 2. GET /api/mobile/desktop/sessions?limit=50
+    if (req.method === 'GET' && pathname === '/api/mobile/desktop/sessions') {
+      const rawLimit = Number(urlObj.searchParams.get('limit') || '50');
+      const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.trunc(rawLimit))) : 50;
+
+      const rpc = await callConversationService(
+        'ListConversations',
+        { pageSize: limit, includeArchived: false },
+        DEFAULT_CONVERSATION_SERVICE_TIMEOUT_MS,
+      );
+      if (!rpc.ok) {
+        sendJson(res, 503, {
+          ok: false,
+          error: 'desktop_live_unavailable',
+          reason: redactSensitiveText(rpc.reason || 'conversation_service_unavailable', getEnv()),
+        });
+        return true;
+      }
+
+      const { byId: projectsById } = scanProjects();
+      const activeConversationId = resolveActiveConversationId();
+      const rawList = Array.isArray(rpc.data?.conversations) ? rpc.data.conversations : [];
+      const sessions = rawList
+        .map((c) => {
+          const id = String(c?.id || c?.conversationId || '').trim();
+          if (!id) return null;
+          const summary = String(c?.state?.summary || c?.summary || '');
+          const rawTitle = String(c?.annotations?.title || summary || '').trim();
+          const title = rawTitle || '未命名会话';
+          const runState = String(c?.state?.runState || c?.runState || '').trim() || 'RUN_STATE_IDLE';
+          const updateTime = c?.state?.updateTime || c?.updateTime || c?.metadata?.updateTime || c?.metadata?.createTime || null;
+          const projectId = c?.metadata?.projectId || c?.projectId || c?.state?.projectId || null;
+          const matchedProject = projectId ? projectsById.get(String(projectId)) || null : null;
+          const projectName = matchedProject?.name || null;
+          const workspacePath = matchedProject?.folderPath || null;
+          const isActiveDesktop = Boolean(activeConversationId && id === activeConversationId);
+          return {
+            id,
+            title,
+            summary,
+            runState,
+            updateTime,
+            projectId,
+            projectName,
+            workspacePath,
+            isActiveDesktop,
+          };
+        })
+        .filter(Boolean);
+
+      sessions.sort((a, b) => {
+        if (a.isActiveDesktop !== b.isActiveDesktop) {
+          return a.isActiveDesktop ? -1 : 1;
+        }
+        return 0;
+      });
+
+      sendJson(res, 200, {
+        ok: true,
+        activeConversationId,
+        sessions,
+      });
+      return true;
+    }
+
+    // 2b. GET /api/mobile/desktop/workspaces
+    if (req.method === 'GET' && pathname === '/api/mobile/desktop/workspaces') {
+      const { list: projects } = scanProjects();
+      const counts = new Map();
+      const rpc = await callConversationService(
+        'ListConversations',
+        { pageSize: 100, includeArchived: false },
+        DEFAULT_CAPABILITIES_PROBE_TIMEOUT_MS,
+      );
+      if (rpc.ok && Array.isArray(rpc.data?.conversations)) {
+        for (const c of rpc.data.conversations) {
+          const pid = c?.metadata?.projectId || c?.projectId || c?.state?.projectId || null;
+          if (!pid) continue;
+          const key = String(pid).trim();
+          if (!key) continue;
+          counts.set(key, (counts.get(key) || 0) + 1);
+        }
+      }
+
+      const workspaces = projects.map((p) => ({
+        id: p.id,
+        name: p.name,
+        folderPath: p.folderPath,
+        folderUri: p.folderUri,
+        builtin: p.builtin,
+        conversationCount: counts.get(p.id) || 0,
+      }));
+
+      workspaces.sort((a, b) => {
+        const aActive = a.conversationCount > 0 || !a.builtin;
+        const bActive = b.conversationCount > 0 || !b.builtin;
+        if (aActive !== bActive) {
+          return aActive ? -1 : 1;
+        }
+        if (b.conversationCount !== a.conversationCount) {
+          return b.conversationCount - a.conversationCount;
+        }
+        if (a.builtin !== b.builtin) {
+          return a.builtin ? 1 : -1;
+        }
+        return a.name.localeCompare(b.name);
+      });
+
+      sendJson(res, 200, {
+        ok: true,
+        workspaces,
+      });
+      return true;
+    }
+
+    // 2c. POST /api/mobile/desktop/workspaces
+    if (req.method === 'POST' && pathname === '/api/mobile/desktop/workspaces') {
+      const body = await readJsonBody(req, MAX_WORKSPACE_BODY_BYTES);
+      const check = validateAndResolveWorkspacePath(body?.folderPath, { platform, fsStat });
+      if (!check.ok) {
+        sendJson(res, check.status, { ok: false, error: check.error });
+        return true;
+      }
+
+      const { dir, list: existingProjects } = scanProjects();
+      const targetKey = normalizeWorkspacePathKey(check.resolved, platform);
+      const existing = existingProjects.find(
+        (p) => p.folderPath && normalizeWorkspacePathKey(p.folderPath, platform) === targetKey,
+      );
+      if (existing) {
+        sendJson(res, 409, {
+          ok: false,
+          error: 'workspace_already_exists',
+          workspace: {
+            id: existing.id,
+            name: existing.name,
+            folderPath: existing.folderPath,
+            folderUri: existing.folderUri,
+            builtin: existing.builtin,
+            conversationCount: 0,
+          },
+        });
+        return true;
+      }
+
+      const rawName = typeof body?.name === 'string' ? body.name.replace(/[\x00-\x1f\x7f]/g, ' ').trim() : '';
+      const fallbackBase = (platform === 'win32' ? path.win32.basename(check.resolved) : path.posix.basename(check.resolved)) || check.resolved;
+      const finalName = Array.from(rawName || fallbackBase).slice(0, MAX_WORKSPACE_NAME_CHARS).join('').trim() || 'Workspace';
+      const id = uuidFn();
+      const folderUri = readablePathToFileUri(check.resolved);
+      const canonicalFolderPath = fileUriToReadablePath(folderUri) || check.resolved.replace(/\\/g, '/');
+
+      const record = {
+        id,
+        name: finalName,
+        projectResources: {
+          resources: [{ folderUri }],
+        },
+        permissionGrants: {
+          v2Migrated: true,
+        },
+        settings: {},
+        isWorkspaceOnly: false,
+        updatedAt: new Date(nowFn()).toISOString(),
+      };
+
+      const targetFile = path.resolve(dir, `${id}.json`);
+      const resolvedDir = path.resolve(dir);
+      if (!targetFile.startsWith(resolvedDir + path.sep)) {
+        sendJson(res, 400, { ok: false, error: 'Invalid workspace target path' });
+        return true;
+      }
+
+      writeJsonAtomicSafe(targetFile, `${JSON.stringify(record, null, 2)}\n`, {
+        fsMkdir,
+        fsWriteFile,
+        fsRename,
+        fsUnlink,
+      });
+
+      sendJson(res, 201, {
+        ok: true,
+        workspace: {
+          id,
+          name: finalName,
+          folderPath: canonicalFolderPath,
+          folderUri,
+          builtin: false,
+          conversationCount: 0,
+        },
+      });
+      return true;
+    }
+
+    // 2d. DELETE /api/mobile/desktop/workspaces/:id
+    if (req.method === 'DELETE' && pathname.startsWith('/api/mobile/desktop/workspaces/')) {
+      const rawIdSeg = pathname.slice('/api/mobile/desktop/workspaces/'.length);
+      let id = '';
+      try {
+        id = decodeURIComponent(rawIdSeg);
+      } catch {
+        sendJson(res, 400, { ok: false, error: 'Invalid workspace id encoding' });
+        return true;
+      }
+      if (!isValidProjectId(id)) {
+        sendJson(res, 400, { ok: false, error: 'Invalid workspace id' });
+        return true;
+      }
+      if (BUILTIN_PROJECT_IDS.has(id)) {
+        sendJson(res, 403, { ok: false, error: 'builtin_workspace_protected' });
+        return true;
+      }
+
+      const dir = resolveProjectsDir();
+      const resolvedDir = path.resolve(dir);
+      const targetFile = path.resolve(resolvedDir, `${id}.json`);
+      if (!targetFile.startsWith(resolvedDir + path.sep)) {
+        sendJson(res, 400, { ok: false, error: 'Invalid workspace id' });
+        return true;
+      }
+      if (!fsExists(targetFile)) {
+        sendJson(res, 404, { ok: false, error: 'workspace_not_found' });
+        return true;
+      }
+
+      fsUnlink(targetFile);
+      sendJson(res, 200, {
+        ok: true,
+        deletedId: id,
+      });
+      return true;
+    }
+
+    // 3. POST /api/mobile/desktop/sessions/new
+    if (req.method === 'POST' && pathname === '/api/mobile/desktop/sessions/new') {
+      const body = await readJsonBody(req, MAX_DESKTOP_BODY_BYTES);
+      const text = typeof body?.text === 'string' ? body.text : '';
+      if (!text.trim()) {
+        sendJson(res, 400, { ok: false, error: 'Prompt text must not be empty' });
+        return true;
+      }
+      if (Buffer.byteLength(text, 'utf8') > MAX_MESSAGE_BYTES) {
+        sendJson(res, 400, { ok: false, error: `Prompt text exceeds ${MAX_MESSAGE_BYTES} bytes` });
+        return true;
+      }
+
+      const flags = [];
+      let cleanTitle = '';
+      if (body?.title !== undefined && body?.title !== null) {
+        cleanTitle = sanitizeTitleForFlag(body.title);
+        if (cleanTitle) {
+          flags.push(`--title=${cleanTitle}`);
+        }
+      }
+      let model = '';
+      if (body?.model !== undefined && body?.model !== null && String(body.model).trim() !== '') {
+        model = String(body.model).trim();
+        if (!MODEL_ID_RE.test(model)) {
+          sendJson(res, 400, { ok: false, error: 'Invalid model identifier' });
+          return true;
+        }
+        flags.push(`--model=${model}`);
+      }
+      let effort = '';
+      if (body?.effort !== undefined && body?.effort !== null && String(body.effort).trim() !== '') {
+        effort = String(body.effort).trim().toLowerCase();
+        if (!/^(low|medium|high|xhigh|max)$/.test(effort)) {
+          sendJson(res, 400, { ok: false, error: 'Invalid reasoning effort' });
+          return true;
+        }
+        flags.push(`--effort=${effort}`);
+      }
+
+      const rawProjectId = body?.projectId !== undefined && body?.projectId !== null
+        ? String(body.projectId).trim()
+        : '';
+      if (rawProjectId && !isValidProjectId(rawProjectId)) {
+        sendJson(res, 400, { ok: false, error: 'Invalid projectId' });
+        return true;
+      }
+
+      if (rawProjectId) {
+        const createBody = {
+          projectId: rawProjectId,
+          ...(cleanTitle ? { title: cleanTitle } : {}),
+          ...(model ? { model } : {}),
+          prompt: [{ text }],
+        };
+        const createRpc = await callConversationService(
+          'CreateConversation',
+          createBody,
+          DEFAULT_CONVERSATION_SERVICE_TIMEOUT_MS,
+        );
+        const createdId = createRpc.ok ? extractConversationIdFromRpc(createRpc.data) : '';
+        if (createdId) {
+          sendJson(res, 200, {
+            ok: true,
+            conversationId: createdId,
+            prompt: text,
+            projectId: rawProjectId,
+          });
+          return true;
+        }
+      }
+
+      const env = getEnv();
+      const resRun = await runAgentApiCommand(['new-conversation', ...flags, '--', text], {
+        env,
+        appDataDirs: resolveCandidateAppDataDirs(),
+        fsExists,
+        fsReadFile,
+        platform,
+        spawnFn,
+        timeoutMs: DEFAULT_AGENTAPI_TIMEOUT_MS,
+      });
+
+      if (!resRun.ok) {
+        sendJson(res, 503, {
+          ok: false,
+          error: 'desktop_live_create_failed',
+          reason: redactSensitiveText(resRun.reason || 'agentapi_failed', env),
+        });
+        return true;
+      }
+
+      const conversationId = extractNewConversationIdFromOutput(resRun.stdout);
+      if (!conversationId) {
+        sendJson(res, 503, {
+          ok: false,
+          error: 'desktop_live_create_failed',
+          reason: 'missing_conversation_id_in_agentapi_output',
+        });
+        return true;
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        conversationId,
+        prompt: text,
+      });
+      return true;
+    }
+
+    // 4-9. /api/mobile/desktop/sessions/:id/{transcript|stream|message|side-question|side-question-send}
+    const sessionMatch = /^\/api\/mobile\/desktop\/sessions\/([^/]+)\/(transcript|stream|message|side-question|side-question-send)$/.exec(pathname);
+    if (sessionMatch) {
+      let convId = '';
+      try {
+        convId = decodeURIComponent(sessionMatch[1]);
+      } catch {
+        sendJson(res, 400, { ok: false, error: 'Invalid conversation id encoding' });
+        return true;
+      }
+      if (!isValidConversationId(convId)) {
+        sendJson(res, 400, { ok: false, error: 'Invalid conversation id' });
+        return true;
+      }
+
+      const action = sessionMatch[2];
+
+      // 4. GET /api/mobile/desktop/sessions/:id/transcript?afterStep=-1&limit=120
+      if (req.method === 'GET' && action === 'transcript') {
+        const rawAfter = urlObj.searchParams.get('afterStep');
+        const parsedAfter = rawAfter !== null && rawAfter.trim() !== '' ? Number(rawAfter) : -1;
+        const afterStep = Number.isFinite(parsedAfter) ? Math.trunc(parsedAfter) : -1;
+
+        const rawLimit = urlObj.searchParams.get('limit');
+        const parsedLimit = rawLimit !== null && rawLimit.trim() !== '' ? Number(rawLimit) : 120;
+        const limit = Number.isFinite(parsedLimit) ? Math.min(500, Math.max(1, Math.trunc(parsedLimit))) : 120;
+
+        const [snap, runState] = await Promise.all([
+          Promise.resolve(readTranscriptSnapshot(convId, afterStep, limit)),
+          fetchConversationRunState(convId),
+        ]);
+
+        sendJson(res, 200, {
+          ok: true,
+          conversationId: convId,
+          entries: snap.entries,
+          lastStepIndex: snap.lastStepIndex,
+          totalEntries: snap.totalEntries,
+          runState,
+        });
+        return true;
+      }
+
+      // 5. GET /api/mobile/desktop/sessions/:id/stream?afterStep=-1
+      if (req.method === 'GET' && action === 'stream') {
+        const rawAfter = urlObj.searchParams.get('afterStep');
+        const parsedAfter = rawAfter !== null && rawAfter.trim() !== '' ? Number(rawAfter) : -1;
+        const afterStep = Number.isFinite(parsedAfter) ? Math.trunc(parsedAfter) : -1;
+        handleTranscriptStream(req, res, convId, afterStep, context);
+        return true;
+      }
+
+      // 6. POST /api/mobile/desktop/sessions/:id/message
+      if (req.method === 'POST' && action === 'message') {
+        const body = await readJsonBody(req, MAX_DESKTOP_BODY_BYTES);
+        const text = typeof body?.text === 'string' ? body.text : '';
+        if (!text.trim()) {
+          sendJson(res, 400, { ok: false, error: 'Message text must not be empty' });
+          return true;
+        }
+        if (Buffer.byteLength(text, 'utf8') > MAX_MESSAGE_BYTES) {
+          sendJson(res, 400, { ok: false, error: `Message text exceeds ${MAX_MESSAGE_BYTES} bytes` });
+          return true;
+        }
+
+        let model = '';
+        if (body?.model !== undefined && body?.model !== null && String(body.model).trim() !== '') {
+          model = String(body.model).trim();
+          if (!MODEL_ID_RE.test(model)) {
+            sendJson(res, 400, { ok: false, error: 'Invalid model identifier' });
+            return true;
+          }
+        }
+        let effort = '';
+        if (body?.effort !== undefined && body?.effort !== null && String(body.effort).trim() !== '') {
+          effort = String(body.effort).trim().toLowerCase();
+          if (!/^(low|medium|high|xhigh|max)$/.test(effort)) {
+            sendJson(res, 400, { ok: false, error: 'Invalid reasoning effort' });
+            return true;
+          }
+        }
+
+        const env = getEnv();
+        const agentApiOpts = {
+          env,
+          appDataDirs: resolveCandidateAppDataDirs(),
+          fsExists,
+          fsReadFile,
+          platform,
+          spawnFn,
+          timeoutMs: DEFAULT_AGENTAPI_TIMEOUT_MS,
+        };
+
+        const userArgs = ['send-message', '--as-user'];
+        if (model) {
+          userArgs.push(`--model=${model}`);
+        }
+        if (effort) {
+          userArgs.push(`--effort=${effort}`);
+        }
+        userArgs.push('--', convId, text);
+
+        let deliveredAsUser = true;
+        let resRun = await runAgentApiCommand(userArgs, agentApiOpts);
+
+        // 若当前版本 agentapi 不识别 --effort，先去掉 --effort 保留 --model 重试
+        if (!resRun.ok && effort && /unknown flag|unrecognized/i.test(resRun.reason || '')) {
+          const retryArgs = ['send-message', '--as-user'];
+          if (model) retryArgs.push(`--model=${model}`);
+          retryArgs.push('--', convId, text);
+          resRun = await runAgentApiCommand(retryArgs, agentApiOpts);
+        }
+
+        // 非 Sidecar 宿主环境不支持 --as-user 时，自动降级为带标题的常规消息通道
+        if (!resRun.ok && /sidecar|unknown flag|unrecognized/i.test(resRun.reason || '')) {
+          deliveredAsUser = false;
+          resRun = await runAgentApiCommand(
+            ['send-message', '--title=Gemineko 手机端', '--', convId, text],
+            agentApiOpts,
+          );
+        }
+
+        if (!resRun.ok) {
+          sendJson(res, 503, {
+            ok: false,
+            error: 'desktop_live_send_failed',
+            reason: redactSensitiveText(resRun.reason || 'agentapi_failed', env),
+          });
+          return true;
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          conversationId: convId,
+          delivered: true,
+          deliveredAsUser,
+        });
+        return true;
+      }
+
+      // 8. GET /api/mobile/desktop/sessions/:id/side-question（读取桌面版已打开的侧边栏快问记录）
+      if (req.method === 'GET' && action === 'side-question') {
+        const snap = sideQuestionStates.get(convId) || {
+          open: false,
+          title: '支线快问',
+          messages: [],
+          streaming: false,
+          updatedAt: null,
+        };
+        sendJson(res, 200, {
+          ok: true,
+          conversationId: convId,
+          ...snap,
+        });
+        return true;
+      }
+
+      // 9. POST /api/mobile/desktop/sessions/:id/side-question-send（手机端续聊桌面侧边栏快问）
+      if (req.method === 'POST' && action === 'side-question-send') {
+        const body = await readJsonBody(req);
+        const text = typeof body?.text === 'string' ? body.text.trim() : '';
+        if (!text) {
+          sendJson(res, 400, { ok: false, error: 'side_question_text_required' });
+          return true;
+        }
+        const safeText = text.slice(0, 8000);
+        const queue = sideQuestionPendingSends.get(convId) || [];
+        queue.push({
+          id: `sq-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          text: safeText,
+          createdAt: nowFn(),
+        });
+        sideQuestionPendingSends.set(convId, queue.slice(-10));
+        // 乐观追加用户消息到当前缓存，手机端立刻可见
+        const existing = sideQuestionStates.get(convId) || {
+          open: true,
+          title: '支线快问',
+          messages: [],
+          streaming: true,
+          updatedAt: nowFn(),
+        };
+        existing.open = true;
+        existing.streaming = true;
+        existing.updatedAt = nowFn();
+        existing.messages = [...existing.messages.slice(-59), { role: 'user', text: safeText }];
+        sideQuestionStates.set(convId, existing);
+        sendJson(res, 200, { ok: true, conversationId: convId, queued: true });
+        return true;
+      }
+    }
+
+    sendJson(res, 404, { ok: false, error: `Unknown desktop live endpoint: ${req.method} ${pathname}` });
+    return true;
+  }
+
+  function close() {
+    for (const cleanup of Array.from(activeStreamCleanups)) {
+      try { cleanup(); } catch {}
+    }
+    activeStreamCleanups.clear();
+    livePreviewSubscribers.clear();
+    sideQuestionStates.clear();
+    sideQuestionPendingSends.clear();
+  }
+
+  return {
+    probeCapabilities,
+    getStatusSummary,
+    handleDesktopRequest,
+    publishLivePreview,
+    syncSideQuestionFromHost,
+    getActiveStreamCount: () => activeStreamCleanups.size,
+    close,
+  };
+}

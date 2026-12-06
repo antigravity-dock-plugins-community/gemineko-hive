@@ -4,6 +4,7 @@
  */
 
 import { buildQuotaContextMonitorSnippet } from '../theme/quota-context-monitor.mjs';
+import { buildHostAudioHelpersSnippet } from './theme/audio-engine-helpers.mjs';
 
 export const GLOBAL_PASSIVE_COOLDOWN_MS = 90_000;
 export const KEYWORD_GROUP_COOLDOWN_MS = 600_000;
@@ -297,6 +298,7 @@ export function resolveHeadpatPlayback(cfg = {}, opts = {}) {
  */
 export function buildHostVoiceRuntimeSnippet() {
   const quotaContextHelpers = buildQuotaContextMonitorSnippet();
+  const audioHelpersSnippet = buildHostAudioHelpersSnippet();
   return `
   function initHostVoiceRuntime(ctx) {
     const VOICE_COOLDOWN_MS = ${GLOBAL_PASSIVE_COOLDOWN_MS};
@@ -304,10 +306,13 @@ export function buildHostVoiceRuntimeSnippet() {
     const HYDRATE_MS = ${HYDRATE_INTERVAL_MS};
     const LONG_THINK_MS = ${LONG_THINKING_MS};
     const STORAGE_KEY = 'gemineko_voice_runtime_v1';
-    const QUOTA_STORAGE_KEY = 'gemineko_quota_context_state_v1';
+    const QUOTA_STORAGE_KEY = 'gemineko_quota_context_state_v2';
+    const LEGACY_QUOTA_STORAGE_KEY = 'gemineko_quota_context_state_v1';
     const DOWNLOAD_BAR_ID = 'gemineko-voice-download-alert';
 
     ${quotaContextHelpers}
+${audioHelpersSnippet}
+    const audioHelpers = (window.__GEMINEKO_AUDIO_HELPERS__ || createGkAudioHelpers()).retain('host-voice-runtime');
 
     const resolveVoicePackMode = ${resolveVoicePackMode.toString()};
     const isLateNightHour = ${isLateNightHour.toString()};
@@ -317,6 +322,7 @@ export function buildHostVoiceRuntimeSnippet() {
     const lastHeadpatVariantByRole = {};
 
     let cfg = ctx.initialConfig && typeof ctx.initialConfig === 'object' ? ctx.initialConfig : {};
+    audioHelpers.syncConfig(cfg);
     let stopped = false;
     let catalog = null;
     let activeRole = String(cfg.voice?.lastRole || 'neon');
@@ -336,10 +342,23 @@ export function buildHostVoiceRuntimeSnippet() {
       quotaLimitWindow: 'unknown',
       quotaResetAtMs: 0,
       quotaSource: 'none',
+      fiveHourRemainingPct: null,
+      weeklyRemainingPct: null,
+      fiveHourResetAtMs: 0,
+      weeklyResetAtMs: 0,
+      bottleneck: 'unknown',
+      groups: null,
+      observedAtMs: 0,
+      synced: false,
     };
+    let lastDomQuotaSnapshot = null;
+    let lastReportedQuotaSig = '';
+    let lastReportedQuotaAt = 0;
     let persistedQuotaInit = null;
     let lastPersistedQuotaJson = '';
     try {
+      // 清理 v1 旧键（历史版本曾因设置页静态说明文案误将剩余配额持久化为 0%）
+      try { localStorage.removeItem(LEGACY_QUOTA_STORAGE_KEY); } catch {}
       const rawInit = localStorage.getItem(QUOTA_STORAGE_KEY) || '';
       if (rawInit) {
         lastPersistedQuotaJson = rawInit;
@@ -362,6 +381,10 @@ export function buildHostVoiceRuntimeSnippet() {
     const CLIENT_ID = 'host-' + Math.random().toString(36).slice(2, 10);
     let lastPassiveAt = -Infinity;
     let currentAudio = null;
+    let currentAudioPoolHandle = null;
+    let currentDuckToken = null;
+    let currentVoiceUntrack = null;
+    let currentExternalStop = null;
     let isSpeaking = false;
     let speechToken = 0;
     let pendingNext = null;
@@ -414,7 +437,7 @@ export function buildHostVoiceRuntimeSnippet() {
 
     function isOwnInjectedNode(el) {
       if (!el || !el.closest) return false;
-      return Boolean(el.closest('#gemineko-cdp-composer-dock, #gemineko-home-right-workshop, #gemineko-meme-picker-pop, #gemineko-reasoning-pill-trigger, #gemineko-model-selector-pop, #gemineko-reasoning-slider-pop, [data-gk-mr-injected="1"]'));
+      return Boolean(el.closest('#gemineko-cdp-composer-dock, #gemineko-home-right-workshop, #gemineko-meme-picker-pop, #gemineko-reasoning-pill-trigger, #gemineko-model-selector-pop, #gemineko-reasoning-slider-pop, #gemineko-telemetry-deck-trigger, #gemineko-telemetry-deck-panel, #gemineko-telemetry-home-bridge, #gemineko-telemetry-chrono-hud, #gemineko-telemetry-archive-drawer, [data-gk-mr-injected="1"], [data-gk-td-injected="1"]'));
     }
 
     function scanHostContextIndicator() {
@@ -429,7 +452,7 @@ export function buildHostVoiceRuntimeSnippet() {
         }
         for (let s = 0; s < scopes.length; s += 1) {
           const root = scopes[s];
-          const nodes = root.querySelectorAll('button, [role="button"], [role="progressbar"], [aria-label], [title]');
+          const nodes = root.querySelectorAll('button, [role="button"], [role="progressbar"], [aria-label], [title], [data-testid="context-usage-indicator"], [data-testid="context-usage-panel"]');
           for (let i = 0; i < nodes.length; i += 1) {
             const el = nodes[i];
             if (!el || isOwnInjectedNode(el)) continue;
@@ -465,7 +488,7 @@ export function buildHostVoiceRuntimeSnippet() {
 
     function scanHostQuotaPanel() {
       try {
-        const sel = '[role="dialog"], [data-radix-popper-content-wrapper], [role="menu"], [data-testid*="settings" i], [data-testid*="usage" i]';
+        const sel = '[role="dialog"], [data-radix-popper-content-wrapper], [role="menu"], [data-testid*="settings" i], [data-testid*="usage" i], [data-testid="model-quota-panel"], [data-testid="context-usage-panel"]';
         const candidates = Array.from(document.querySelectorAll(sel));
         if (isSettingsOrUsageRoute() && !document.querySelector('[data-testid="conversation-view"]')) {
           const mainEl = document.querySelector('main');
@@ -476,9 +499,10 @@ export function buildHostVoiceRuntimeSnippet() {
           if (!el || !el.isConnected || isOwnInjectedNode(el)) continue;
           if (el.hidden || el.getAttribute?.('aria-hidden') === 'true') continue;
           if (el.matches?.('[data-testid="conversation-view"]') || el.querySelector?.('[data-testid="conversation-view"]')) continue;
-          const raw = String(el.textContent || '');
+          // 优先 innerText 保留块级换行，防止整页粘成单行导致分组标题失效与文案误判
+          const raw = String((typeof el.innerText === 'string' && el.innerText.trim()) ? el.innerText : (el.textContent || ''));
           if (raw.length < 24 || raw.length > 14000) continue;
-          if (!/(?:Models\\s*&\\s*Usage|Model\\s+Quota|Weekly\\s+Limit|Five\\s+Hour\\s+Limit|5[\\s-]?hour\\s+limit|Your\\s+plan:|Available\\s+AI\\s+credits|模型与配额|模型与猫粮配额|每周剩余|本周剩余|5\\s*小时剩余|当前方案：|当前猫窝方案：|可用\\s*AI\\s*额度)/i.test(raw)) {
+          if (!/(?:Models\\s*&\\s*Usage|Model\\s+Quota|Weekly\\s+Limit|Five\\s+Hour\\s+Limit|5[\\s-]?hour\\s+limit|Your\\s+plan:|Available\\s+AI\\s+credits|\\bUsage\\b[\\s\\S]{0,160}\\d{1,3}(?:\\.\\d+)?\\s*%\\s*left\\b|(?:Gemini\\s+Models|Claude\\s+and\\s+GPT\\s+models|Orchestrator)[\\s\\S]{0,120}\\d{1,3}(?:\\.\\d+)?\\s*%\\s*(?:left|remaining)|模型与配额|模型与猫粮配额|每周剩余|本周剩余|5\\s*小时剩余|当前方案：|当前猫窝方案：|可用\\s*AI\\s*额度)/i.test(raw)) {
             continue;
           }
           const snap = parseQuotaPanelSnapshot(raw, Date.now());
@@ -488,9 +512,72 @@ export function buildHostVoiceRuntimeSnippet() {
       return null;
     }
 
+    function isValidFinitePct(v) {
+      return v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v));
+    }
+
+    function reportQuotaSnapshotToSidecar(snap, activeGroup) {
+      if (stopped || !ctx?.server || !snap || typeof snap !== 'object') return;
+      const groups = snap.groups && typeof snap.groups === 'object' ? snap.groups : {};
+      const groupKeys = Object.keys(groups);
+      const hasValidGroup = groupKeys.some((k) => {
+        const g = groups[k];
+        return Boolean(
+          g && (
+            isValidFinitePct(g.effectiveRemainingPct) ||
+            isValidFinitePct(g.fiveHourRemainingPct) ||
+            isValidFinitePct(g.weeklyRemainingPct)
+          )
+        );
+      });
+      const hasMeta = (snap.planTier && snap.planTier !== 'unknown') || (snap.aiCredits !== null && snap.aiCredits !== undefined && snap.aiCredits !== '');
+      if (!hasValidGroup && !hasMeta) return;
+      const now = Date.now();
+      const sig = JSON.stringify({
+        planTier: snap.planTier || 'unknown',
+        aiCredits: snap.aiCredits ?? null,
+        groups,
+      });
+      if (sig === lastReportedQuotaSig && now - lastReportedQuotaAt < 60_000) return;
+      lastReportedQuotaSig = sig;
+      lastReportedQuotaAt = now;
+      const primaryPool = groups[activeGroup] || groups.gemini || groups.default || (groupKeys[0] ? groups[groupKeys[0]] : null);
+      try {
+        const headers = { 'Content-Type': 'application/json' };
+        if (ctx.sideToken) headers['X-Sidecar-Token'] = ctx.sideToken;
+        fetch(ctx.server + '/api/telemetry/quota-snapshot', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            observedAtMs: Number(snap.observedAtMs) || now,
+            planTier: snap.planTier || 'unknown',
+            aiCredits: snap.aiCredits ?? null,
+            activeGroup: activeGroup || 'gemini',
+            groups,
+            effectiveRemainingPct: isValidFinitePct(primaryPool?.effectiveRemainingPct) ? Number(primaryPool.effectiveRemainingPct) : null,
+            fiveHourRemainingPct: isValidFinitePct(primaryPool?.fiveHourRemainingPct) ? Number(primaryPool.fiveHourRemainingPct) : null,
+            weeklyRemainingPct: isValidFinitePct(primaryPool?.weeklyRemainingPct) ? Number(primaryPool.weeklyRemainingPct) : null,
+            resetAtMs: Number(primaryPool?.resetAtMs) || 0,
+            source: snap.source || 'dom-panel',
+          }),
+        }).catch(() => {});
+      } catch {}
+    }
+
     function evaluateAndDispatchQuotaContext(activity, { allowSpeak = true } = {}) {
       const domContext = scanHostContextIndicator();
       const domQuota = scanHostQuotaPanel();
+      if (domQuota && typeof domQuota === 'object') {
+        const prevGroups = lastDomQuotaSnapshot?.groups && typeof lastDomQuotaSnapshot.groups === 'object' ? lastDomQuotaSnapshot.groups : {};
+        const mergedGroups = { ...prevGroups, ...(domQuota.groups || {}) };
+        lastDomQuotaSnapshot = {
+          observedAtMs: Number(domQuota.observedAtMs) || Date.now(),
+          planTier: (domQuota.planTier && domQuota.planTier !== 'unknown') ? domQuota.planTier : (lastDomQuotaSnapshot?.planTier || 'unknown'),
+          aiCredits: domQuota.aiCredits !== undefined && domQuota.aiCredits !== null ? domQuota.aiCredits : (lastDomQuotaSnapshot?.aiCredits ?? null),
+          groups: mergedGroups,
+          source: domQuota.source || 'dom-panel',
+        };
+      }
       const res = quotaContextEval.evaluate({
         activity: activity || lastActivitySnapshot || {},
         domContext,
@@ -498,7 +585,31 @@ export function buildHostVoiceRuntimeSnippet() {
         isHomePage: isHomePageView(),
         nowMs: Date.now(),
       });
-      latestQuotaContext = res;
+      if (domQuota && lastDomQuotaSnapshot) {
+        reportQuotaSnapshotToSidecar(lastDomQuotaSnapshot, res.quotaGroup);
+      }
+      const snapGroups = lastDomQuotaSnapshot?.groups && typeof lastDomQuotaSnapshot.groups === 'object' ? lastDomQuotaSnapshot.groups : null;
+      const activePool = snapGroups ? (snapGroups[res.quotaGroup] || snapGroups.default || null) : null;
+      const fiveHourPct = isValidFinitePct(activePool?.fiveHourRemainingPct) ? Number(activePool.fiveHourRemainingPct) : null;
+      const weeklyPct = isValidFinitePct(activePool?.weeklyRemainingPct) ? Number(activePool.weeklyRemainingPct) : null;
+      const bottleneck = activePool?.bottleneck || 'unknown';
+      const poolResetAtMs = Number(activePool?.resetAtMs) || Number(res.quotaResetAtMs) || 0;
+      const synced = Boolean(
+        fiveHourPct !== null ||
+        weeklyPct !== null ||
+        isValidFinitePct(res.quotaRemainingPct)
+      );
+      latestQuotaContext = {
+        ...res,
+        fiveHourRemainingPct: fiveHourPct,
+        weeklyRemainingPct: weeklyPct,
+        fiveHourResetAtMs: bottleneck === '5h' ? poolResetAtMs : 0,
+        weeklyResetAtMs: bottleneck === 'weekly' ? poolResetAtMs : 0,
+        bottleneck,
+        groups: snapGroups ? { ...snapGroups } : null,
+        observedAtMs: Number(lastDomQuotaSnapshot?.observedAtMs) || 0,
+        synced,
+      };
       persistQuotaContextState();
 
       if (allowSpeak) {
@@ -511,7 +622,7 @@ export function buildHostVoiceRuntimeSnippet() {
           playVoice({ triggerKind: 'event', role: activeRole, voiceId: pickVariant('quota-reset'), mode: 'drop-if-busy' });
         }
       }
-      return res;
+      return latestQuotaContext;
     }
 
     function isHostEnglish() {
@@ -555,6 +666,26 @@ export function buildHostVoiceRuntimeSnippet() {
       }
     }
 
+    function releaseVoiceAudioResources() {
+      const extStop = currentExternalStop;
+      currentExternalStop = null;
+      if (typeof extStop === 'function') {
+        try { extStop(); } catch {}
+      }
+      if (typeof currentVoiceUntrack === 'function') {
+        try { currentVoiceUntrack(); } catch {}
+        currentVoiceUntrack = null;
+      }
+      if (currentAudioPoolHandle) {
+        try { audioHelpers.pool.release(currentAudioPoolHandle); } catch {}
+        currentAudioPoolHandle = null;
+      }
+      if (currentDuckToken) {
+        try { audioHelpers.endVoiceDuck(currentDuckToken); } catch {}
+        currentDuckToken = null;
+      }
+    }
+
     function stopCurrentAudio({ clearPending = true } = {}) {
       speechToken += 1;
       clearPlaybackTimers();
@@ -566,6 +697,7 @@ export function buildHostVoiceRuntimeSnippet() {
         } catch {}
         currentAudio = null;
       }
+      releaseVoiceAudioResources();
       isSpeaking = false;
     }
 
@@ -586,6 +718,7 @@ export function buildHostVoiceRuntimeSnippet() {
       if (myToken !== speechToken) return;
       clearPlaybackTimers();
       currentAudio = null;
+      releaseVoiceAudioResources();
       isSpeaking = false;
       const next = pendingNext;
       pendingNext = null;
@@ -599,6 +732,17 @@ export function buildHostVoiceRuntimeSnippet() {
 
     function startSpeechItem(item) {
       if (!item || stopped) return;
+      const voiceKey = 'voice:' + String(item.voiceId || 'speech');
+      const wantsAudio = Boolean(
+        item.shouldPlayAudio &&
+        item.src &&
+        !document.hidden &&
+        audioHelpers.isTrackEnabled('voice')
+      );
+      // 同一语音 50ms 冷却期内连点直接防抖，不误掐正在播报的前一条人声
+      if (wantsAudio && isSpeaking && currentAudioPoolHandle?.key === voiceKey && !audioHelpers.pool.canPlay(voiceKey)) {
+        return;
+      }
       stopCurrentAudio({ clearPending: false });
       claimGlobalVoice();
       const myToken = speechToken;
@@ -613,36 +757,48 @@ export function buildHostVoiceRuntimeSnippet() {
         }
       }
 
-      if (item.shouldPlayAudio && item.src) {
-        try {
-          let fallbackTried = false;
-          const playUrl = (url) => {
-            const audio = new Audio(url);
-            audio.volume = item.vol;
-            currentAudio = audio;
-            const onDone = () => finishCurrentSpeech(myToken);
-            const onErr = () => {
-              if (!fallbackTried && item.fallbackSrc && item.fallbackSrc !== url && myToken === speechToken && !stopped) {
-                fallbackTried = true;
-                playUrl(item.fallbackSrc);
-                return;
+      if (wantsAudio) {
+        const poolHandle = { kind: 'voice', key: voiceKey, token: myToken };
+        if (audioHelpers.pool.acquire(voiceKey, poolHandle)) {
+          currentAudioPoolHandle = poolHandle;
+          currentDuckToken = audioHelpers.beginVoiceDuck('voice-' + myToken);
+          try {
+            let fallbackTried = false;
+            const playUrl = (url) => {
+              const audio = new Audio(url);
+              // 真人/角色语音台词严禁变调，恒定原调 1.0
+              audio.playbackRate = 1;
+              audio.volume = item.vol;
+              if (typeof currentVoiceUntrack === 'function') {
+                try { currentVoiceUntrack(); } catch {}
               }
-              onDone();
+              currentVoiceUntrack = audioHelpers.registerVoiceAudio(audio);
+              currentAudio = audio;
+              const onDone = () => finishCurrentSpeech(myToken);
+              const onErr = () => {
+                if (!fallbackTried && item.fallbackSrc && item.fallbackSrc !== url && myToken === speechToken && !stopped) {
+                  fallbackTried = true;
+                  playUrl(item.fallbackSrc);
+                  return;
+                }
+                onDone();
+              };
+              audio.addEventListener('ended', onDone, { once: true });
+              audio.addEventListener('pause', onDone, { once: true });
+              audio.addEventListener('error', onErr, { once: true });
+              if (!finishTimer) finishTimer = setTimeout(onDone, 12_000);
+              audio.play().catch(onErr);
             };
-            audio.addEventListener('ended', onDone, { once: true });
-            audio.addEventListener('error', onErr, { once: true });
-            if (!finishTimer) finishTimer = setTimeout(onDone, 12_000);
-            audio.play().catch(onErr);
-          };
-          playUrl(item.src);
-          return;
-        } catch {
-          finishCurrentSpeech(myToken);
-          return;
+            playUrl(item.src);
+            return;
+          } catch {
+            finishCurrentSpeech(myToken);
+            return;
+          }
         }
       }
 
-      // 静音仅出字幕：保留短暂阅读间隔再切下一句
+      // 静音或通道冷却期间仅出字幕：保留短暂阅读间隔再切下一句
       finishTimer = setTimeout(() => finishCurrentSpeech(myToken), pendingNext ? 2600 : 1200);
     }
 
@@ -704,46 +860,19 @@ export function buildHostVoiceRuntimeSnippet() {
       return { role: safeRole, voiceId, subtitle };
     }
 
-    function reportAchievementEvent(payload) {
-      if (stopped) return Promise.resolve(null);
-      const headers = { 'Content-Type': 'application/json' };
-      if (ctx.sideToken) headers['X-Sidecar-Token'] = ctx.sideToken;
-      return fetch(ctx.server + '/api/achievements/event', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload || {}),
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((res) => {
-          if (res?.newlyUnlocked?.length) {
-            const firstId = res.newlyUnlocked[0];
-            const specificMap = {
-              'ach-error-10': 'ach-error-10',
-              'ach-night-owl': 'ach-night-owl',
-              'ach-conv-1000': 'ach-conv-1000',
-              'ach-streak-30': 'ach-streak-30',
-              'ach-platinum': 'ach-all-chorus',
-            };
-            const voiceId = specificMap[firstId] || pickVariant('ach-unlock');
-            playVoice({ triggerKind: 'achievement', role: activeRole, voiceId, bypassCooldown: true, mode: 'queue' });
-          }
-          return res;
-        })
-        .catch(() => null);
+    // 成就系统已下线：保留向后兼容空方法，不再上报解锁事件或弹窗广播
+    function reportAchievementEvent() {
+      return Promise.resolve(null);
     }
 
     function matchAndHandleUserText(rawText) {
       const text = String(rawText || '').trim();
       if (!text) return;
-      reportAchievementEvent({ type: 'conversation', hour: new Date().getHours() });
       const rules = catalog?.keywordRules || [];
       const low = text.toLowerCase();
       for (const rule of rules) {
         if (Array.isArray(rule.patterns) && rule.patterns.some((p) => p && low.includes(String(p).toLowerCase()))) {
-          const hit = playVoice({ triggerKind: 'keyword', role: activeRole, voiceId: rule.id, groupKey: rule.groupKey });
-          if (hit) {
-            reportAchievementEvent({ type: 'keyword', groupKey: rule.groupKey });
-          }
+          playVoice({ triggerKind: 'keyword', role: activeRole, voiceId: rule.id, groupKey: rule.groupKey });
           break;
         }
       }
@@ -903,7 +1032,6 @@ export function buildHostVoiceRuntimeSnippet() {
       })
       .catch(() => {});
 
-    reportAchievementEvent({ type: 'active', hour: new Date().getHours() });
     let festTimer = null;
     let statusTimer = null;
     let quotaWatchTimer = null;
@@ -936,6 +1064,7 @@ export function buildHostVoiceRuntimeSnippet() {
       if (document.hidden) {
         stopBackgroundTimers();
         clearQuotaClickTimers();
+        stopCurrentAudio({ clearPending: true });
       } else {
         startBackgroundTimers();
       }
@@ -982,30 +1111,52 @@ export function buildHostVoiceRuntimeSnippet() {
           isSpinosaurusActive: Boolean(opts?.isSpinosaurusActive),
           isParadeBurst: Boolean(opts?.isParadeBurst),
         });
+        let played = false;
+        let playReason = decision.reason;
         if (decision.shouldPlayAudio && ctx?.server) {
-          stopCurrentAudio({ clearPending: true });
-          claimGlobalVoice();
-          const myToken = speechToken;
-          isSpeaking = true;
-          try {
-            const audio = new Audio(ctx.server + decision.audioPath + '?v=0.9.6');
-            audio.volume = decision.volume;
-            currentAudio = audio;
-            const done = () => finishCurrentSpeech(myToken);
-            audio.addEventListener('ended', done, { once: true });
-            audio.addEventListener('error', done, { once: true });
-            finishTimer = setTimeout(done, 6000);
-            audio.play().catch(done);
-          } catch {
-            finishCurrentSpeech(myToken);
+          const headpatKey = 'headpat:' + safeRole;
+          if (document.hidden || !audioHelpers.isTrackEnabled('voice')) {
+            playReason = document.hidden ? 'page-hidden' : 'voice-track-muted';
+          } else if (!audioHelpers.pool.canPlay(headpatKey)) {
+            playReason = 'audio-cooldown-or-busy';
+          } else {
+            stopCurrentAudio({ clearPending: true });
+            claimGlobalVoice();
+            const myToken = speechToken;
+            const poolHandle = { kind: 'headpat', key: headpatKey, token: myToken };
+            if (audioHelpers.pool.acquire(headpatKey, poolHandle)) {
+              currentAudioPoolHandle = poolHandle;
+              currentDuckToken = audioHelpers.beginVoiceDuck('headpat-' + myToken);
+              isSpeaking = true;
+              played = true;
+              try {
+                const audio = new Audio(ctx.server + decision.audioPath + '?v=0.9.6');
+                // 摸头角色语音保持原调，严禁微变调
+                audio.playbackRate = 1;
+                audio.volume = decision.volume;
+                currentVoiceUntrack = audioHelpers.registerVoiceAudio(audio);
+                currentAudio = audio;
+                const done = () => finishCurrentSpeech(myToken);
+                audio.addEventListener('ended', done, { once: true });
+                audio.addEventListener('pause', done, { once: true });
+                audio.addEventListener('error', done, { once: true });
+                finishTimer = setTimeout(done, 6000);
+                audio.play().catch(done);
+              } catch {
+                finishCurrentSpeech(myToken);
+                played = false;
+              }
+            } else {
+              playReason = 'audio-cooldown-or-busy';
+            }
           }
         }
         return {
           role: decision.role,
           variant: decision.variant,
           subtitle: decision.subtitle,
-          played: decision.shouldPlayAudio,
-          reason: decision.reason,
+          played,
+          reason: playReason,
         };
       },
       stopHeadpat() {
@@ -1019,16 +1170,20 @@ export function buildHostVoiceRuntimeSnippet() {
           stopCurrentAudio({ clearPending: true });
         }
       },
-      registerExternalAudio(audio) {
+      registerExternalAudio(audio, onStop) {
         if (!audio) return;
         stopCurrentAudio({ clearPending: true });
         claimGlobalVoice();
         const myToken = speechToken;
         currentAudio = audio;
+        currentExternalStop = typeof onStop === 'function' ? onStop : null;
+        currentDuckToken = audioHelpers.beginVoiceDuck('ext-' + myToken);
+        currentVoiceUntrack = audioHelpers.registerVoiceAudio(audio);
         isSpeaking = true;
         const done = () => finishCurrentSpeech(myToken);
         try {
           audio.addEventListener?.('ended', done, { once: true });
+          audio.addEventListener?.('pause', done, { once: true });
           audio.addEventListener?.('error', done, { once: true });
         } catch {}
         finishTimer = setTimeout(done, 12_000);
@@ -1040,14 +1195,19 @@ export function buildHostVoiceRuntimeSnippet() {
       getQuotaContextState() {
         return latestQuotaContext;
       },
+      scanQuotaNow() {
+        if (stopped) return latestQuotaContext;
+        return evaluateAndDispatchQuotaContext(lastActivitySnapshot, { allowSpeak: false });
+      },
     };
 
     return {
       updateConfig(nextCfg) {
         if (nextCfg && typeof nextCfg === 'object') {
           cfg = nextCfg;
+          audioHelpers.syncConfig(cfg);
           const vpMode = resolveVoicePackMode(cfg).renderer;
-          if (vpMode === 'native' || vpMode === 'subtitle-only') {
+          if (vpMode === 'native' || vpMode === 'subtitle-only' || cfg.enabled === false || cfg.focusMode === true || !audioHelpers.isTrackEnabled('voice')) {
             stopCurrentAudio({ clearPending: true });
             const bar = document.getElementById(DOWNLOAD_BAR_ID);
             if (bar) bar.remove();
@@ -1083,7 +1243,6 @@ export function buildHostVoiceRuntimeSnippet() {
             headers,
             body: JSON.stringify({ voice: { lastRole: nextRole } }),
           }).catch(() => {});
-          reportAchievementEvent({ type: 'role', role: nextRole });
           const outPlayed = playVoice({ triggerKind: 'event', role: oldRole, voiceId: pickVariant('switch-out'), mode: 'interrupt' });
           if (outPlayed) {
             playVoice({ triggerKind: 'event', role: nextRole, voiceId: pickVariant('switch-in'), bypassCooldown: true, mode: 'queue' });
@@ -1095,12 +1254,10 @@ export function buildHostVoiceRuntimeSnippet() {
         if (activity.hasError && activity.errorSeq && activity.errorSeq !== lastErrorSeq) {
           lastErrorSeq = activity.errorSeq;
           playVoice({ triggerKind: 'event', role: activeRole, voiceId: pickVariant('tool-error') });
-          reportAchievementEvent({ type: 'error' });
         }
 
         if (askNow && !lastAskActive) {
           playVoice({ triggerKind: 'event', role: activeRole, voiceId: pickVariant('ask-question') });
-          reportAchievementEvent({ type: 'ask' });
         }
         lastAskActive = askNow;
 
@@ -1112,7 +1269,6 @@ export function buildHostVoiceRuntimeSnippet() {
           if (elapsed >= 4000 && !activity.hasError && activity.turnSignature && activity.turnSignature !== lastTurnSig) {
             lastTurnSig = activity.turnSignature;
             playVoice({ triggerKind: 'event', role: activeRole, voiceId: pickVariant('task-done') });
-            reportAchievementEvent({ type: 'error-reset' });
           }
         }
         prevActive = isActive;
@@ -1138,6 +1294,7 @@ export function buildHostVoiceRuntimeSnippet() {
         intervals.clear();
         seenBubbleSigs.clear();
         stopCurrentAudio({ clearPending: true });
+        audioHelpers.releaseOwner('host-voice-runtime');
         const bar = document.getElementById(DOWNLOAD_BAR_ID);
         if (bar) bar.remove();
         delete window.__geminekoVoice;

@@ -1,5 +1,151 @@
 # Changelog
 
+## [1.2.4] - 2026-12-06
+
+### Added
+- **移动端工作区浏览、Git Diff/PR 与受控终端接口（[mobile-workspace.mjs](src/sidecar/mobile-workspace.mjs)、[mobile-bridge.mjs](src/sidecar/mobile-bridge.mjs)、[mobile-workspace.test.mjs](tests/mobile-workspace.test.mjs)）**：
+  - 补齐 `GET /api/mobile/workspace/tree`（支持目录树浏览、跳过构建/依赖目录、阻断路径穿越与敏感目录）、`GET /api/mobile/workspace/git`（Git 状态、单文件 Diff、可选 PR 列表与敏感凭据拦截）及 `POST /api/mobile/terminal/exec`（限定 `admin` 配对设备、15~20s 超时与 64 KiB 输出截断），与 `Gemineko App v0.7.0-beta.4` 配套打通；
+- **桌面直连会话模型同步与推理强度透传（[desktop-live.mjs](src/sidecar/desktop-live.mjs)）**：
+  - `/transcript` 快照返回 `activeModel` 供手机端同步当前会话模型，新建会话与桌面续聊支持接收并透传 `--effort`（并在旧版 `agentapi` 不支持 `--effort` 时自动回退保留 `--model` 重试）。
+
+## [1.2.3] - 2026-12-06
+
+### Added
+- **桌面端「支线快问（Side Question）」、Swarm 实时状态与移动端音频流式透传（[host-injector.mjs](src/cdp/host-injector.mjs)、[desktop-live.mjs](src/sidecar/desktop-live.mjs)、[mobile-bridge.mjs](src/sidecar/mobile-bridge.mjs)、[server.mjs](src/sidecar/server.mjs)）**：
+  - 宿主注入器采集当前会话 Side Question DOM 状态并上报至 `/api/desktop/side-question-sync`，同时向移动端开放 `GET /api/mobile/desktop/sessions/:id/side-question` 与 `POST .../side-question-send` 续聊队列接口，配套 Gemineko App `v0.7.0-beta.3+`；
+  - 新增 `GET /api/mobile/swarm/state`（支持 `?conversationId=` 按会话查询），同步桌面端 Swarm 成员、任务组与公告板消息；
+  - `/api/mobile/fs/raw` 与 `READABLE_AUDIO_MIME_MAP` 新增 `.wav`、`.mp3`、`.m4a`、`.ogg`、`.flac`、`.aac`、`.opus` 音频 MIME 白名单流式透传，支持移动端文件预览内直接试听工作区音频产物。
+
+### Fixed
+- **修复全息数据观测台「吞吐猫速」`/m` `/s` 切换按钮点击失效、调色板悬停弹出、废弃白色商店抽屉及 Sidecar 滚轮卡死问题（[holo-renderers.mjs](src/cdp/telemetry-holo/holo-renderers.mjs)、[holo-optics-css.mjs](src/cdp/telemetry-holo/holo-optics-css.mjs)、[host-injector.mjs](src/cdp/host-injector.mjs)、[theme-lifecycle-entry.mjs](src/cdp/theme/theme-lifecycle-entry.mjs)、[theme-bridge-interactions.mjs](src/cdp/theme/theme-bridge-interactions.mjs)、[gemineko-theme.css](src/theme/gemineko-theme.css)、[theme-workshop.js](src/theme/theme-workshop.js)）**：
+  - 将「吞吐猫速」`/m` `/s` 按钮组抽离到 `.gk-holo-kicker` 顶行右侧、速率数值下移至独立 `.gk-holo-vel-meta-row`，并提升 `.gk-holo-vel-unit-tabs` 的 3D 景深与 `z-index: 16`，避免左翼宽行穿透右翼 3D 面板背面遮挡点击；
+  - 为主窗口 `.gk-dock-theme-btn` 与 `#gemineko-dock-minibar` 补齐 `mouseenter` / `mouseleave` 联动（`openMiniBar` / `scheduleCloseMiniBar` / `cancelCloseMiniBar`），鼠标悬停即可直接弹出调色板并支持点选、离开自动收起；
+  - 彻底移除 `openNativeSidecarWorkshop()` 对已淘汰白色 `#gemineko-home-workshop` 浮层的首页/兜底触发，并将汉化标签 `哈基米蜂巢` 纳入 `UNIFIED_SWARM_TAB_RE` 与直达查找链路，从调色板打开商店默认直接切入原生《基米窝 · Swarm》Sidecar；
+  - 解除 `.gn-workshop-drawer` 的 `max-height: calc(100vh - 96px)` 内滚锁定与 `html`/`body` 上的 `overflow-x: clip`，改由页面主视口自然流式上下滚动并兼容 `window.scrollY` 位置保持，修复 Sidecar 面板上下滚轮无效问题。
+
+## [1.2.2] - 2026-12-05
+
+### Added
+- **手机端双池配额（Gemini / Claude）实时透传（[server.mjs](src/sidecar/server.mjs)、[mobile-bridge.mjs](src/sidecar/mobile-bridge.mjs)、[mobile-desktop-live.test.mjs](tests/mobile-desktop-live.test.mjs)）**：
+  - `GET /api/mobile/status` 新增脱敏字段 `quotaPools`（包含 `gemini` 与 `claude` 两池的 `remainingPct`、`resetAt`、`state`、`updatedAt`），由 `telemetryAggregator.getOverview({}).quota` 自动汇总下发，配套 Gemineko App `v0.7.0-beta.2+`。
+
+## [1.2.1] - 2026-12-05
+
+### Fixed
+- **修复手机端流式预览（`live_preview`）误采整轮顶层容器导致工具记录与步骤清单文本粘连的问题（[host-injector.mjs](src/cdp/host-injector.mjs)、[desktop-live.mjs](src/sidecar/desktop-live.mjs)、[mobile-desktop-live.test.mjs](tests/mobile-desktop-live.test.mjs)）**：
+  - 将 `extractLiveAssistantPreviewText()` 的候选选择器从整轮顶层容器 `[data-testid="agent-response"]` 收敛为纯正文叶子节点 `[data-testid="planner-response-text"]`（排除工具分组、运行面板、变更文件卡片与步骤清单容器），并增加 DOM 粘连噪声拦截守卫；
+  - 在 `normalizeTranscriptRow()` 的 `MODEL + GENERIC` 分支剔除 `Created At` / `Completed At` 元信息后仅剩纯 `OK` 的 `update_steps` / `update_focus` 确认回执，避免移动端出现无意义工具卡片。
+
+## [1.2.0] - 2026-12-05
+
+### Added
+- **L1 桌面原生实时流式直连与交互增强（[host-injector.mjs](src/cdp/host-injector.mjs)、[desktop-live.mjs](src/sidecar/desktop-live.mjs)、[server.mjs](src/sidecar/server.mjs)、[mobile-desktop-live.test.mjs](tests/mobile-desktop-live.test.mjs)）**：
+  - 在宿主注入层新增 `90 ms` 实时助手正文分片采集并上报 `/api/desktop/live-stream-chunk`，由 `desktop-live.mjs` 通过 `event: live_preview` SSE 零延迟广播至已连接的 Gemineko App，并将底层 transcript 轮询缩至 `200 ms`、解析 `PLANNER_RESPONSE` 中的 `ask_question` 问题及 `update_steps` 任务步骤进度清单并透传至移动端、桌面续聊统一走 `agentapi send-message --as-user`；
+  - 过滤 `remark-github-blockquote-alert` 内联 `<style>` CSS 文本避免实时流漏字污染，放宽 `ConversationService` 超时至 `15s`，并自动过滤 VPN/虚拟网卡 IPv4 避免下发不可达局域网地址；
+- **基米窝引擎内置「📱 手机互联」（桌面直连桥接 + 零暴露远程服务器中继可视化配置 + 开机常驻守护）（#38，[mobile-connect-manager.mjs](src/sidecar/mobile-connect-manager.mjs)、[server.mjs](src/sidecar/server.mjs)、[start-desktop-relay.ps1](scripts/start-desktop-relay.ps1)、[theme-workshop.js](src/theme/theme-workshop.js)、[gemineko-runtime.js](src/theme/gemineko-runtime.js)、[mobile-connect-manager.test.mjs](tests/mobile-connect-manager.test.mjs)）**：
+  - 新增 `mobile-connect-manager.mjs`：在 Sidecar 内自动托管固定端口（默认 `28016`）伴生移动桥 HTTP/WebSocket 监听器，并在绑定前先行回环探测 `/healthz` 优雅让渡并兼容外部开机常驻守护（`external-daemon`），同时支持在引擎内直接托管远程服务器 SSH `-R` 反向隧道（指数退避重连、专用 Ed25519 密钥一键生成与最小权限 `authorized_keys` 部署命令、服务器指纹自动探测，严禁向前端泄露私钥）；
+  - 升级 `scripts/start-desktop-relay.ps1` 自动读取 `mobile-connect-config.json` 与 `relay-config.json` 并支持配置变更热重连；支持在 Windows 下通过 `GeminekoHiveDesktopBridge` 计划任务一键安装/启停开机常驻守护；
+  - 在侧边栏主导航与主题工坊新增 **「📱 手机互联」** 专题页，提供桌面直连开关与局域网 URL 复制、6 位一次性配对码生成、远程服务器零暴露中继配置与已配对设备角色/吊销管理。
+- **取消 17 项成就门槛并全量转化为开放控件与自由自用替换体系（[achievement-catalog.mjs](src/theme/achievement-catalog.mjs)、[widget-store.mjs](src/theme/widget-store.mjs)、[widgets/registry.json](widgets/registry.json)、[server.mjs](src/sidecar/server.mjs)、[theme-workshop.js](src/theme/theme-workshop.js)）**：
+  - 彻底下线成就解锁机制与 403 门禁，原 3 套全角色立绘皮肤（`crown` / `pajama` / `ultimate`）、6 套配色预设、4 张内置壁纸及 5 角色私房话/大合唱语音全部默认开放；
+  - 将原成就奖励转化为 3 个独立开放交互控件槽位（总计 **17 个槽位**、56 个内置控件包）：`character-skin`（立绘皮肤）、`stage-wallpaper`（背景壁纸）与 `theme-atmosphere`（专属配色氛围），并与旧配置双向联动同步；
+  - 在「🧩 控件商店」和 Sidecar `POST /api/skins/pick` 新增自定义立绘目录/单张图片替换、在线下载一键穿戴、以及通过 `GWIDGET1:` 口令携带安全 HTTPS `mediaUrl` / `spriteBaseUrl` 分享自定义样式的能力（远端同步及口令分享均自动剔除本机磁盘路径）。
+- **全息数据观测台「吞吐猫速 / Token Velocity」新增每秒（`/s`）档位（[holo-renderers.mjs](src/cdp/telemetry-holo/holo-renderers.mjs)、[host-telemetry-deck-runtime.mjs](src/cdp/host-telemetry-deck-runtime.mjs)、[holo-optics-css.mjs](src/cdp/telemetry-holo/holo-optics-css.mjs)）**：
+  - 速率折线图标题栏新增 `/m` 与 `/s` 实时切换开关，支持状态持久化与折线图 Hover Tooltip 秒级速率换算展示，并修复 `holo-prism` 切面切换配额分组时局部刷新覆盖速率区的问题。
+
+### Fixed
+- **修复主窗口斜杠（`/`）指令弹层重影透字/双边框截断与「📱 手机互联」面板滚轮失效问题（[theme-css-controls.mjs](src/cdp/theme/theme-css-controls.mjs)、[theme-css-base.mjs](src/cdp/theme/theme-css-base.mjs)、[gemineko-theme.css](src/theme/gemineko-theme.css)、[theme-workshop.js](src/theme/theme-workshop.js)）**：
+  - 提高 `[role="listbox"]` / `[role="menu"]` / `.agy-overlay` 不透明度并收敛 `backdrop-filter`，移除对 `[role="listbox"]` 强制加上的 `position: relative`、顶部发光条伪元素与内外层双边框套娃，消除背景透字和底部选项截断；
+  - 为 `.gn-workshop-drawer > *`、`.gn-mc-wrap`、`.gn-mc-card` 补齐 `flex-shrink: 0` 与滚动容器属性，并在同 Tab 异步重绘前后保持 `scrollTop`，彻底修复「📱 手机互联」鼠标滚轮无响应与跳回顶部的问题；
+  - 清理面板示例占位符与单元测试中的隐私 IP/指纹为标准 RFC 5737 示例值。
+- **适配 Google Antigravity `v2.38.0`（含 `v2.36`–`v2.37` DOM 与 API Key 模式变化）（[host-model-reasoning-runtime.mjs](src/cdp/host-model-reasoning-runtime.mjs)、[quota-context-monitor.mjs](src/theme/quota-context-monitor.mjs)、[host-voice-runtime.mjs](src/cdp/host-voice-runtime.mjs)、[host-i18n-runtime.mjs](src/cdp/host-i18n-runtime.mjs)）**：
+  - 支持开启 Gemini API Key 模式时原生隐藏 `Orchestrator`/第三方模型与配额面板的真实状态同步：过滤 `Using your Gemini API key`、`Manage API Key`、`Upgrade to AI Pro/Ultra` 等非模型行避免误分类，在浮层提供简洁模式提示与原生「管理 API Key」直达入口；
+  - 适配新版 `[data-model-label]`、`[data-effort]`、`[data-testid="model-quota-panel"]`（`% left` 格式）、`[data-testid="context-usage-panel"]` 与动态 `Gemini 3.8/3.7/3.6 Flash` / `Gemini 3.1 Pro` 识别；修复未同步配额 `remainingPct === null` 被 `Number(null)` 强转导致假报 `余 0%` 的缺陷，并补充新版设置、配额与 API Key 英文词条汉化。
+- **跨平台修复 Linux / macOS 动态 CDP 端口发现与无 `unzip` 解压兜底（#36、#37，[host-injector.mjs](src/cdp/host-injector.mjs)、[asset-pack-manager.mjs](src/sidecar/asset-pack-manager.mjs)、[v238-adapt-and-issues.test.mjs](tests/v238-adapt-and-issues.test.mjs)）**：
+  - `readDevToolsActivePort()` 按 Electron `userData` 规则补充 Linux（`$XDG_CONFIG_HOME` / `~/.config`）与 macOS（`~/Library/Application Support`）大小写兼容探测；
+  - `defaultExtractZip()` 在 Linux/macOS 依次尝试 `unzip`、`bsdtar`、`python3 -m zipfile` 与基于 `node:zlib` 的零外部依赖 ZIP 解压实现（含目录穿越拦截与缺失工具明确提示）。
+- **修复开放控件商店切换配色氛围/壁纸/立绘皮肤误触 Sidecar 重启断连与侧栏重复导航栏问题（[theme-workshop.js](src/theme/theme-workshop.js)、[gemineko-theme.css](src/theme/gemineko-theme.css)、[gemineko-runtime.js](src/theme/gemineko-runtime.js)）**：
+  - 修正 `OFFICIAL_EXPECTED_RENDERERS` 与 `widgets/registry.json` 中 18 个新增官方控件包 `renderer` 不一致导致的误判降级并触发 `/api/dev/restart-sidecar` 断连（补充全量官方控件映射自动化回归断言），并加固 `refreshUnifiedBridgeEndpoint()` 在重启换端口窗口内的持续 `/api/gemineko-endpoint` 重探测自愈；
+  - 在侧栏已显示顶部 5 格主导航（`.gn-primary-nav`）时自动隐藏工坊内重复的第二排 4 键 Tab（`.gn-ws-tabs`）并切换为单行紧凑控制条（保留 `embed=workshop` 内嵌模式的独立 Tab 栏与双击标题炼丹炉彩蛋）。
+
+## [1.1.4] - 2026-12-03
+
+### Added
+- **全局规则编辑、公网零暴露 SSH 反向隧道、设备管理员 RBAC 与 Antigravity 远程唤醒/官方 SHA-512 一键升级（#35，[desktop-control.mjs](src/sidecar/desktop-control.mjs)、[mobile-bridge.mjs](src/sidecar/mobile-bridge.mjs)、[server.mjs](src/sidecar/server.mjs)、[start-desktop-relay.ps1](scripts/start-desktop-relay.ps1)、[desktop-control.test.mjs](tests/desktop-control.test.mjs)）**：
+  - 新增 `desktop-control.mjs`：实现固定路径 `~/.gemini/AGENTS.md` 只读与写入（自动生成 `.bak` 备份、`expectedSha256` 乐观锁冲突返回 `409`、`256 KiB` 体积上限返回 `413`）、读取零暴露公网 SSH 中继配置、切片解析 `app.asar` 精准探测桌面版 Antigravity（如 `2.37.0`）状态与无壳唤醒、以及基于官方 `latest-<arch>-win.yml` 与强制流式 SHA-512 校验的异步静默升级状态机；
+  - `mobile-bridge.mjs` 新增设备角色 `role`（`admin`/`member`，历史与首台设备默认 `admin`，本机回环支持 `POST /api/mobile/devices/:deviceId/role` 调权），并在 `/api/mobile/status` 附加 `isAdmin`/`relayConfigured`/`antigravity` 摘要，挂载 8 条 `/api/mobile/*` 特权路由（非管理员 `403`）；
+  - 新增 `scripts/start-desktop-relay.ps1` 常驻 `28016` Sidecar 与指数退避自愈 SSH `-R` 反向隧道脚本；全仓测试 **12 套全绿**。
+
+### Performance
+- **冷启动覆盖与接管提速（[host-asar-patcher.mjs](src/host-asar-patcher.mjs)、[server.mjs](src/sidecar/server.mjs)、[host-injector.mjs](src/cdp/host-injector.mjs)、[theme-dom-sync.mjs](src/cdp/theme/theme-dom-sync.mjs)）**：
+  - 新增离线主题快照 `cold-theme-cache.json` 在首帧加载阶段预套底色、侧栏与输入栏主题变量，正式主题挂载或卸载时自动清理预览 `<style>` 标签，减少冷启白闪；
+  - `host-asar` 注入器（`0.8.7`）新增 `process.kill(pid, 0)` 快速进程判活与在途请求中断抢占，避免冷启干等失效端口超时；
+  - `/api/host-bootstrap.js` 新增内存缓冲缓存并在主题变更时自动失效，生产启动将原生补丁自愈延后至端口监听之后异步执行；`CdpHostInjector` 启用指数退避重连（`400ms` 起步，稳定后回落 `15s`）。
+
+### Fixed
+- **根治测试环境 CDP 劫持宿主与死端口长期裂图（#34，[server.mjs](src/sidecar/server.mjs)、[host-injector.mjs](src/cdp/host-injector.mjs)、[host-asar-patcher.mjs](src/host-asar-patcher.mjs)、[gemineko-hive.test.mjs](tests/gemineko-hive.test.mjs)）**：
+  - 补齐自更新端到端单测遗漏的 `enableCdp: false`，并在 `createHiveSidecarServer` 新增 `shouldEnableCdpInjector()` 隔离护栏（检测到 `NODE_TEST_CONTEXT` 或传入沙盒 `runtimeEndpointPath` 时默认禁用 CDP，防止自动化测试覆写真实桌面窗口后端口销毁导致裂图）；
+  - 宿主注入脚本新增不可逆 12 位 `window.__GEMINEKO_HOST_TOKEN_FP__` 与连续失联计数 `window.__GEMINEKO_HOST_CONN_FAILS__`，并在活动轮询恢复时顺带触发裂图节流自愈；
+  - 加固 `CdpHostInjector.verifyAndReinject()` 与 `host-asar` 注入器：检测窗口绑定死端口或同端口重启 Token 失配时自动重注接管，同时依据 `runtime-endpoint.json` 与 loopback 探活避免双活 Sidecar 互相反复抢占。
+
+## [1.1.3] - 2026-12-03
+
+### Added
+- **移动端扩展控件目录与单体下载接口（#33，[mobile-bridge.mjs](src/sidecar/mobile-bridge.mjs)、[mobile-bridge.test.mjs](tests/mobile-bridge.test.mjs)）**：
+  - 新增受 256-bit Bearer Token 强制鉴权（禁 query token）的 `GET /api/mobile/widgets/catalog` 与 `GET /api/mobile/widgets/download/:id`（严格 ID 正则 `/^[a-zA-Z0-9][a-zA-Z0-9_-]{1,63}$/` 防穿越、64 KiB 体积硬上限返回 `413`、生成标准 `GWIDGET1:` 分享码），支持 Gemineko App 按需单独下载并安装扩展控件；全仓测试 **11 套 150 项全绿**。
+
+## [1.1.2] - 2026-12-03
+
+### Added
+- **桌面工作区精准管理、会话项目名解析与手机附件上传（#32，[desktop-live.mjs](src/sidecar/desktop-live.mjs)、[mobile-bridge.mjs](src/sidecar/mobile-bridge.mjs)、[mobile-desktop-live.test.mjs](tests/mobile-desktop-live.test.mjs)）**：
+  - 自动读取 `~/.gemini/config/projects/*.json` 将 `GET /api/mobile/desktop/sessions` 的 `projectId` 映射为人类可读 `projectName` 与解码后的 `workspacePath`，告别 UUID 显示；
+  - 新增受 256-bit Bearer Token 强鉴权的 `GET / POST / DELETE /api/mobile/desktop/workspaces`：支持实时统计各工作区会话数、按桌面原版 Schema 校验真实目录后新增工作区（拦截 UNC/控制字符/重复 409），以及安全移除工作区配置（内置系统项目 403 保护、仅删 `.json` 记录绝不删源码目录）；
+  - `POST /api/mobile/desktop/sessions/new` 支持携带合法 `projectId` 优先走 `ConversationService/CreateConversation` 精准归属所选工作区；
+  - 新增 `POST /api/mobile/fs/upload?name=<filename>`（白名单扩展名、15 MiB 流上限 413、`realpathSync` 边界校验），将手机图片/文档附件安全落盘至 `<appDataDir>/mobile_uploads/` 供桌面 Agent 直接查看；全仓测试 **11 套 149 项全绿**。
+
+## [1.1.1] - 2026-12-03
+
+### Added
+- **电脑端移动桥 L1 桌面原生会话直连（#31，[desktop-live.mjs](src/sidecar/desktop-live.mjs)、[mobile-bridge.mjs](src/sidecar/mobile-bridge.mjs)、[server.mjs](src/sidecar/server.mjs)、[mobile-desktop-live.test.mjs](tests/mobile-desktop-live.test.mjs)）**：
+  - 新增 6 个受 256-bit Bearer Token 强制鉴权的 L1 桌面主进程原生会话端点，配合 Gemineko App 实现「L1 桌面直连 → L2 `agy acp` 自动降级 → L3 官方 Remote Control 兜底」三层协同架构：
+    - `GET /api/mobile/desktop/capabilities`（及 `/api/mobile/status` 中的向后兼容 `desktopLive` 摘要）：自动探测官方 `agentapi`、`ConversationService` 与当前桌面活跃会话 `activeConversationId`；
+    - `GET /api/mobile/desktop/sessions`：经官方 `ConversationService/ListConversations` 返回原生桌面会话列表并置顶当前桌面活跃会话；
+    - `GET /api/mobile/desktop/sessions/:id/transcript` 与 `GET /api/mobile/desktop/sessions/:id/stream`（SSE）：增量解析 `transcript.jsonl`（过滤内部 `SYSTEM_SDK` / `sender=system` / `[quota]` 噪声、全量脱敏 `ANTIGRAVITY_CSRF_TOKEN`、纳入移动 SSE 池上限与断连/吊销句柄清理）；
+    - `POST /api/mobile/desktop/sessions/:id/message` 与 `POST /api/mobile/desktop/sessions/new`：原生 `shell: false` + `--` 选项终止符调用 `language_server.exe agentapi`（68 KiB 流层请求体上限返回 `413`、严禁暴露 `ANTIGRAVITY_CSRF_TOKEN`）。
+  - 全仓自动化测试扩展至 **11 套套件 146 项全部通过**（跨模型终审 **97/100 PASS**）。
+
+## [1.1.0] - 2026-12-02
+
+### Added
+- **第 14 号开放控件槽位「无框全息光学数据观测台 (`telemetry-deck`)」与 5 角色专属「星轨光雕」立绘（#25、#29，[telemetry-aggregator.mjs](src/telemetry/telemetry-aggregator.mjs)、[host-telemetry-deck-runtime.mjs](src/cdp/host-telemetry-deck-runtime.mjs)、[holo-optics-css.mjs](src/cdp/telemetry-holo/holo-optics-css.mjs)、[holo-renderers.mjs](src/cdp/telemetry-holo/holo-renderers.mjs)、[assets/sprites/holo/](assets/sprites/holo/)）**：
+  - **3 套无框光学全息范式 + 档案馆直达**：默认启用 `official-td-holo-cone`（光锥悬浮投影仪：右上角星源离轴体积光锥 + 左右翼微曲环幕全息屏 + 4 层 Z 轴鼠标视差 + 破框裸眼 3D 角色舞台），并内置 `official-td-holo-prism`（佩珀尔全息棱锥，4 维切面惯性旋转）、`official-td-holo-nebula`（激光干涉星云场）、`official-td-archive-console`（猫窝星穹档案馆直达）与 `native` 原生还原；自动无损兼容旧版 `astral-orrery` / `neko-bridge` / `chronograph-hud` 配置；
+  - **5 角色专属「星轨光雕」纯光学全息像**：在 `assets/sprites/holo/` 内置 5 位角色独立招牌动作 RGBA 透明底全息像（Neon 托四芒星轨、Hydrogen 太刀居合拔刀、Carbon 双手碳晶巨剑侧举、Claude 自动翻页魔法书与剑指施法、GPT 龙翼大张与激光龙爪），全息光锥与准星自动联动当前角色光色与流式呼吸，并支持一键切入纯光学模式；
+  - **本地只读遥测聚合与双池用量预测**：新增鉴权路由 `GET /api/telemetry/overview`、`GET /api/telemetry/daily`、`POST /api/telemetry/quota-snapshot`，只读增量扫描本地 `transcript.jsonl`，呈现 5h/周双池配额与用量预测、Tok 速率折线图、上下文健康度与缓存命中率、18 周热力图、5 角色出勤榜及 Sidecar「📊 观测台」本地战报 PNG 导出；支持 `neko-zh` / `zh` / `off` 三态文案即时切换；Theme Studio MCP 同步扩展至 14 槽位。
+- **伴侣台全屏自由拖拽磁吸与隐私工作区一键脱敏（[dock-drag-geometry.mjs](src/cdp/dock-drag-geometry.mjs)、[host-injector.mjs](src/cdp/host-injector.mjs)、[theme-bridge-interactions.mjs](src/cdp/theme/theme-bridge-interactions.mjs)、[dock-drag-snap.test.mjs](tests/dock-drag-snap.test.mjs)、[privacy-showcase.test.mjs](tests/privacy-showcase.test.mjs)）**：
+  - 输入栏小猫伴侣台支持自由拖动到屏幕任意位置、边界与参考线磁吸对齐、锁定/复位与关联浮层同步跟随；
+  - 新增隐私工作区脱敏开关，可在录屏或演示时一键遮蔽侧栏真实工作区名称并跟随宿主布局动态重算遮罩几何。
+- **电脑端移动桥 `/api/mobile/*` 与受鉴权只读远程文件查看（#26、#30，[mobile-bridge.mjs](src/sidecar/mobile-bridge.mjs)、[server.mjs](src/sidecar/server.mjs)、[mobile-bridge.test.mjs](tests/mobile-bridge.test.mjs)）**：
+  - 默认严格绑定 `127.0.0.1`；开启 `GEMINEKO_MOBILE_LAN=1` 时强制校验回环来源隔离桌面管理路由（非回环返回 `403`），支持 6 位一次性配对码交换 256-bit Bearer Token（磁盘仅存 SHA-256 哈希）、独立移动 SSE 连接池（上限 16）、`lanUrls` 双端回退、`/api/mobile/acp/tunnel` 桌面 ACP 升级隧道、RFC 9110 `206 Partial Content` 资产断点续传及主题/控件/成就同步；
+  - 新增 `GET /api/mobile/fs/read`（UTF-8 行切片、2 MiB 上限、NUL 二进制探测）与 `GET / HEAD /api/mobile/fs/raw`（15 MiB 常见位图流式输出、`ETag 304`，`.svg` 归回文本防脚本风险），经 `realpathSync` 前后双检硬拦截 UNC、路径穿越、`.env*`、`.ssh/`、密钥与 OAuth 凭据文件。
+- **统一浮层与动效系统、音频池防炸麦、Canvas 性能工具与无打扰新手引导（#27、#28，[overlay-motion-tokens.mjs](src/cdp/theme/overlay-motion-tokens.mjs)、[audio-engine-helpers.mjs](src/cdp/theme/audio-engine-helpers.mjs)、[canvas-perf-helpers.mjs](src/cdp/theme/canvas-perf-helpers.mjs)、[onboarding-fsm.mjs](src/theme/onboarding-fsm.mjs)、[docs/overlay-motion-guide.md](docs/overlay-motion-guide.md)）**：
+  - 统一 `--gk-z-*` 层级 Token、`--gk-dur-*` 时长与 `prefers-reduced-motion` 降级，补齐 Toast `pauseOnHover` + WAAPI 退场、Tooltip 延迟与边界避让、抽屉 `overscroll-behavior: contain` 及 Modal 焦点闭环；
+  - 新增统一音频池（并发上限 4、50ms 冷却防连点炸麦、人声播报 `-6dB` Ducking）、Canvas `DPR <= 2` 与对象池/切后台停帧助手、以及 Theme Workshop 首次单次引导状态机。
+
+### Performance
+- **全息观测台、拖拽与后端缓存降载优化（[host-telemetry-deck-runtime.mjs](src/cdp/host-telemetry-deck-runtime.mjs)、[holo-renderers.mjs](src/cdp/telemetry-holo/holo-renderers.mjs)、[host-injector.mjs](src/cdp/host-injector.mjs)、[telemetry-aggregator.mjs](src/telemetry/telemetry-aggregator.mjs)、[mobile-bridge.mjs](src/sidecar/mobile-bridge.mjs)）**：
+  - 全息面板与浮标均关闭时停止后台 25s 空转轮询；高频 `onActivity()` 走轻量快径仅更新右上角星芒触发器；`localStorage` 缓存按内容签名去重写入；视差 `pointermove` 复用缓存矩形减少同步 Reflow；
+  - 体积光束与星尘底光 Canvas 引擎均加 `32ms`（约 30fps）限帧，并按几何/角色/主题签名缓存渐变对象；
+  - 伴侣台拖拽 `pointermove` 改为 `requestAnimationFrame` 合批；`getDaily()` 增加按 `days` 隔离的 3s TTL 缓存（上限 16 项）；`mobile-bridge` `fileHashCache` 增加 1024 项 FIFO 上限。
+
+### Fixed
+- **全息立绘直出路由兼容与裂图自愈（[server.mjs](src/sidecar/server.mjs)、[host-telemetry-deck-runtime.mjs](src/cdp/host-telemetry-deck-runtime.mjs)）**：新增白名单路径 `/gemineko-sprites/holo/<role>.png`（拦截路径穿越，缺失回退 `holo/neon.png`，保留 `?pack=holo` 兼容）以兼容旧版冷启静态代理；重开面板时主动清理残留 `.gk-holo-3d-stage.is-broken` 实现断图自愈，并补全卸载时的定时器句柄与 `data-gk-telemetry-deck` 属性清理。
+- **Windows 高频配置持久化 `EPERM` 容错（[host-theme-config.mjs](src/theme/host-theme-config.mjs)）**：为原子写入临时文件补充自增序号及 `EPERM`/`EBUSY` 重试覆盖兜底，避免连续保存或杀毒扫描锁文件时抛出异常；完整工作台同步补调隐私脱敏几何重算。
+- **修复 SSE 长连接堆积打满 Chromium 同源 6 连接池导致全屏立绘/图标裂图与状态卡死的问题（#24，[server.mjs](src/sidecar/server.mjs)、[gemineko-runtime.js](src/theme/gemineko-runtime.js)、[host-injector.mjs](src/cdp/host-injector.mjs)、[theme-visual-stages.mjs](src/cdp/theme/theme-visual-stages.mjs)）**：
+  - 服务端 `/api/host-events` 新增并发槽位硬上限（`role=host <= 2`、`role=sidecar <= 1`，总计 `<= 3`，为图片与 API 预留至少 3 个 HTTP/1.1 并发槽位），超限时发送 `event: superseded` 并主动断开最老连接；
+  - 侧栏与主窗口客户端在收到 `superseded` 后停止重连，并在页面隐藏（`document.hidden`）或卸载（`pagehide`）时立即释放 SSE 连接；主窗口恢复连接或切回前台时自动重试已裂图的立绘元素（`recoverBrokenSprites`）。
+- **修复模型配额面板将设置页静态说明误判为 `余 0%` 且缓存永久黏死的问题（#23，[quota-context-monitor.mjs](src/theme/quota-context-monitor.mjs)、[host-voice-runtime.mjs](src/cdp/host-voice-runtime.mjs)、[host-model-reasoning-runtime.mjs](src/cdp/host-model-reasoning-runtime.mjs)）**：
+  - 过滤 `Models & Usage` 设置页超额抵扣静态说明文案，改用 `el.innerText` 保留块级换行，修复 `0% used` 与窗口名误判；持久化键升级至 `v2` 自动清理旧脏缓存并增加过期自愈；全仓自动化测试扩展至 **10 套套件 142 项全部通过**。
+
 ## [1.0.4] - 2026-12-01
 
 ### Performance

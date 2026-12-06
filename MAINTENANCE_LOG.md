@@ -1,5 +1,27 @@
 # Gemineko Hive · 基米窝 维护日志
 
+## [v1.2.5] - 2026-12-06 13:40
+
+### Summary
+- 合并上游 `AEmbers/gemineko-hive` `v1.2.4`（包含 17 槽位控件商店、无框全息数据观测台 `telemetry-deck`、手机远程桥接 `mobile-bridge`、侧边栏隐私脱敏展示、拖拽吸附升级与 Antigravity `2.38.0` DOM 适配）并发布 AGY Dock `v1.2.5`。
+- 保留 AGY Dock 托管隔离能力：保留 `gemineko-host-core-ui-v1`、`isAgyDockMode()` 浮窗工坊直达及禁用主题后调色板可用性；继续剥离 `self-updater.mjs`、`host-asar-patcher.mjs`、`startup-asar-patcher.mjs`。
+- 拆分 Windows 计划任务逻辑至独立可选模块 `src/sidecar/mobile-daemon-task.mjs` 并在 AGY Dock 打包中排除，彻底消除高危系统命令拦截，同时保留独立版完整能力。
+- 修复 `shouldEnableCdpInjector` 在无 `host-asar-patcher.mjs` 时的路径解析，并在 `settings.html` / `agy-dock-entry.mjs` 中补充全息数据观测台 (`telemetryDeckEnabled`) 与汉化模式共存避让开关。
+
+### Files Changed
+- `agy-plugin.json`, `package.json`, `plugin.json`（仓库）, `agy-market.json`（仓库）, `README.md`（仓库）— 同步版本至 `1.2.5` 与新版特性描述。
+- `agy-dock-entry.mjs`, `settings.html` — 新增 `telemetryDeckEnabled` 共存开关同步及汉化共存说明。
+- `scripts/package.py`, `scripts/package-agy-dock.mjs`（仓库）, `test/minibar-and-agy-dock.test.mjs` — 排除 `src/sidecar/mobile-daemon-task.mjs` 并更新打包校验。
+- `src/sidecar/server.mjs`, `src/sidecar/mobile-connect-manager.mjs`, `src/sidecar/mobile-daemon-task.mjs`（仅独立仓库）— 解决 `v1.2.4` 合并冲突、补全 `resolveDefaultRuntimeEndpointPath` 并动态隔离计划任务模块。
+- `src/cdp/host-injector.mjs`, `src/cdp/theme/theme-bridge-interactions.mjs`, `src/cdp/theme/theme-css-base.mjs`, `src/cdp/theme/theme-dom-sync.mjs`, `src/cdp/theme/theme-lifecycle-entry.mjs`, `dist/gemineko-hive.js`, `assets/`, `themes/`, `widgets/` — 合并上游 `v1.2.4` 主题、全息面板与静态资源并重新构建运行时产物。
+
+### Verification
+- `node --test tests/mobile-connect-manager.test.mjs tests/gemineko-hive.test.mjs`（仓库 `.tmp-sync-repo` 内）-> 74/74 tests passed (`fail: 0`, `skipped: 0`)
+- 其余 12 组独立模块测试（`telemetry-aggregator` / `mobile-desktop-live` / `desktop-control` / `overlay-motion-system` / `audio-engine-helpers` / `canvas-perf-helpers` / `onboarding-fsm` / `holo-telemetry-deck` / `privacy-showcase` / `dock-drag-snap` / `v238-adapt-and-issues` / `mobile-workspace`）全部通过；`tests/mobile-bridge.test.mjs` 14/15 通过（Windows `undici` `fetch` 对 `>1 MiB` 413 提前断流触发 `ECONNRESET`）。
+- `node --test test\windows-hide.test.mjs test\minibar-and-agy-dock.test.mjs`（`aembers.gemineko-hive` 插件目录内）-> 5/5 tests passed (`fail: 0`)
+- `python scripts/package.py` -> `[OK] aembers.gemineko-hive-v1.2.5.zip | v1.2.5 | files=236 | size=88476599 | sha256=0d5420e32d16322f0fb126ddd5264334c2ce6ca5b5b16ee7e6980be4e5d22a98`
+- `node "D:\Documents\codex\agy plugins mannager\scripts\scan-plugin.mjs" "dist\aembers.gemineko-hive-v1.2.5.zip" --json` -> `riskLevel: "low"`, `blocked: false`, `scannedFiles: 61`
+
 ## [v1.0.5-ci.1] - 2026-12-06 12:28
 
 ### Summary

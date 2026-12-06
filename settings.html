@@ -190,7 +190,7 @@
         </div>
 
         <div class="field">
-          <label class="lbl" for="i18nMode">界面汉化 (Host Localization)</label>
+          <label class="lbl" for="i18nMode">界面汉化（可与汉化/美化插件共存，需避让时选关闭）</label>
           <select id="i18nMode">
             <option value="auto">自动跟随 (Auto)</option>
             <option value="neko-zh">萌系中文 (Neko ZH)</option>
@@ -226,6 +226,13 @@
         </label>
         <label class="toggle-row">
           <div>
+            <span>无框全息数据观测台 (Telemetry Deck)</span>
+            <small>在输入栏上方显示全息用量数据板（若已启用美化或监控插件，可关掉此项避免重复统计）</small>
+          </div>
+          <input id="telemetryDeckEnabled" type="checkbox" />
+        </label>
+        <label class="toggle-row">
+          <div>
             <span>反重力冷启动动画 (Startup Animation)</span>
             <small>连接 Antigravity 时播放星钻与五哈基米入场动画</small>
           </div>
@@ -252,6 +259,7 @@
       voiceEnabled: true,
       memesEnabled: true,
       startupEnabled: true,
+      telemetryDeckEnabled: true,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -266,6 +274,7 @@
       $('voiceEnabled').checked = s.voiceEnabled !== false;
       $('memesEnabled').checked = s.memesEnabled !== false;
       $('startupEnabled').checked = s.startupEnabled !== false;
+      $('telemetryDeckEnabled').checked = s.telemetryDeckEnabled !== false;
     }
 
     function readForm() {
@@ -277,6 +286,7 @@
         voiceEnabled: $('voiceEnabled').checked,
         memesEnabled: $('memesEnabled').checked,
         startupEnabled: $('startupEnabled').checked,
+        telemetryDeckEnabled: $('telemetryDeckEnabled').checked,
         _updatedAt: Date.now(),
       };
     }

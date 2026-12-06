@@ -128,6 +128,14 @@ function syncSettingsJsonToThemeStore() {
   if (typeof raw.startupEnabled === 'boolean') {
     patch.startup = { enabled: raw.startupEnabled };
   }
+  if (typeof raw.telemetryDeckEnabled === 'boolean') {
+    const store = createThemeConfigStore();
+    const curSlots = store.get()?.widgetSlots || {};
+    patch.widgetSlots = {
+      ...curSlots,
+      'telemetry-deck': raw.telemetryDeckEnabled ? 'official-td-holo-cone' : 'native',
+    };
+  }
 
   if (Object.keys(patch).length > 0) {
     const store = createThemeConfigStore();

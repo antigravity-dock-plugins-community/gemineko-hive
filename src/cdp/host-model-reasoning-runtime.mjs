@@ -81,6 +81,7 @@ export const CONSTELLATION_SLOT_POINTS = Object.freeze([
 export const EFFORT_ORDER = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 
 let cachedStarGemDataUri = '';
+let cachedBrandLogoDataUri = '';
 
 /**
  * 读取去人物纯彩钻透明 PNG 并转为 Data URI（供主窗口 0ms 零网络加载，避免旧 Sidecar 未重启时 404）。
@@ -94,6 +95,23 @@ export function loadReasoningStarGemDataUri() {
     if (buf && buf.length > 0) {
       cachedStarGemDataUri = `data:image/png;base64,${buf.toString('base64')}`;
       return cachedStarGemDataUri;
+    }
+  } catch {}
+  return '';
+}
+
+/**
+ * 读取 Gemineko Hive 品牌四芒星钻 Logo（assets/logo.png）并转为 Data URI，供无容器模型选择器中央视觉焦点复用。
+ * @returns {string}
+ */
+export function loadBrandLogoDataUri() {
+  if (cachedBrandLogoDataUri) return cachedBrandLogoDataUri;
+  try {
+    const absPath = fileURLToPath(new URL('../../assets/logo.png', import.meta.url));
+    const buf = fs.readFileSync(absPath);
+    if (buf && buf.length > 0) {
+      cachedBrandLogoDataUri = `data:image/png;base64,${buf.toString('base64')}`;
+      return cachedBrandLogoDataUri;
     }
   } catch {}
   return '';
@@ -127,6 +145,9 @@ export function classifyModelFamily(rawText) {
   const s = String(rawText || '').trim();
   if (!s) return '';
   const low = s.toLowerCase();
+  if (/(?:using\s+your\b.*\bapi\s+key|manage\s+api\s+key|upgrade\s+for\s+access|upgrade\s+to\s+ai\s+(?:pro|ultra)|view\s+plans|not\s+available\s+on\s+your\s+plan|\bview\s+usage\b|context\s+window)/i.test(low)) {
+    return '';
+  }
   if (/(?:orchestrator|总管编排|编排模式|编排喵)/i.test(s)) return 'orchestrator';
   if (/\bneon\b|氖基米/i.test(low)) return 'neon';
   if (/\bcarbon\b|碳基米/i.test(low)) return 'carbon';
@@ -489,6 +510,7 @@ export function computeSliderPopoverLayout(params) {
  *   compRect?: {left:number,top:number,right:number,bottom:number}|null,
  *   convRect?: {left:number,right:number}|null,
  *   triggerRect?: {left:number,top:number,right:number,bottom:number}|null,
+ *   dockRect?: {left:number,top:number,right:number,bottom:number}|null,
  *   sliderRect?: {left:number,top:number,right:number,bottom:number}|null,
  *   sliderDock?: 'left'|'right'|'top'|'',
  *   popW?: number,
@@ -511,10 +533,35 @@ export function computeModelSelectorLayout(params) {
   const minSafeLeft = Math.max(12, convLeft + 10);
   const maxSafeLeft = Math.max(minSafeLeft, Math.min(vw - popW - 12, convRight - popW - 10));
 
-  // 默认左边缘贴齐输入框左侧（向右展开），天然完整避开停靠在输入框左侧的推理档位器（如北斗星穹）
+  // 默认左边缘贴齐输入框左侧，底边严格悬浮在输入框顶边（compRect.top）与触发器顶边较高者之上，绝不砸进输入框
+  const anchorTop = Math.min(
+    Number.isFinite(Number(triggerRect.top)) ? Number(triggerRect.top) : vh,
+    Number.isFinite(Number(compRect.top)) ? Number(compRect.top) : vh,
+  );
   let left = Math.max(minSafeLeft, Math.min(maxSafeLeft, compRect.left));
-  let bottom = Math.max(16, vh - triggerRect.top + 12);
+  let bottom = Math.max(16, vh - anchorTop + 12);
   let avoided = false;
+
+  // 若输入栏小猫（#gemineko-cdp-composer-dock）与浮层水平重叠且侵入其高度，自动向上抬升避让
+  const dr = p.dockRect;
+  const hasVisibleDock = Boolean(
+    dr &&
+    Number.isFinite(dr.left) &&
+    Number.isFinite(dr.right) &&
+    Number.isFinite(dr.top) &&
+    Number.isFinite(dr.bottom) &&
+    (dr.right - dr.left) > 20 &&
+    (dr.bottom - dr.top) > 16 &&
+    dr.top < anchorTop + 40
+  );
+  if (hasVisibleDock) {
+    const dockOverlapsH = (left < dr.right + 8) && (left + popW > dr.left - 8);
+    const popBottomY = vh - bottom;
+    if (dockOverlapsH && popBottomY > dr.top - 8) {
+      bottom = Math.max(bottom, vh - dr.top + 10);
+      avoided = true;
+    }
+  }
 
   const sr = p.sliderRect;
   const hasVisibleSlider = Boolean(
@@ -651,8 +698,13 @@ export function detectReasoningColorScheme(env) {
   return 'dark';
 }
 
-/** 模型选择器单控件包内置 4 套高保真形态 + 原生回退 */
+/** 模型选择器单控件包内置 9 套高保真形态（含 5 套无容器形态）+ 原生回退 */
 export const MODEL_SELECTOR_RENDERER_META = Object.freeze([
+  { id: 'constellation-tree', packId: 'official-ms-constellation-tree', icon: '✶', label: '星座跃迁光树', short: '星光树', frameless: true },
+  { id: 'celestial-arc', packId: 'official-ms-celestial-arc', icon: '⌒', label: '星穹光弧扇', short: '光弧扇', frameless: true },
+  { id: 'floating-silk', packId: 'official-ms-floating-silk', icon: '〰', label: '悬浮光丝阶梯', short: '光丝梯', frameless: true },
+  { id: 'orbital-halo', packId: 'official-ms-orbital-halo', icon: '◎', label: '环轨星穹舞台', short: '环轨台', frameless: true },
+  { id: 'aurora-stream', packId: 'official-ms-aurora-stream', icon: '≈', label: '横向极光光羽带', short: '极光带', frameless: true },
   { id: 'character-roster', packId: 'official-ms-character-roster', icon: '🐾', label: '猫娘点将编队台', short: '点将台' },
   { id: 'element-matrix', packId: 'official-ms-element-matrix', icon: '◈', label: '星穹元素晶格舱', short: '元素舱' },
   { id: 'galaxy-map', packId: 'official-ms-galaxy-map', icon: '✦', label: '宇宙星系跃迁图', short: '星系图' },
@@ -663,7 +715,7 @@ export const MODEL_SELECTOR_RENDERER_META = Object.freeze([
 /**
  * 规范化模型选择器控件包渲染形态 ID（兼容官方包 ID 与直接渲染器名）。
  * @param {string} raw
- * @returns {'character-roster'|'element-matrix'|'galaxy-map'|'prism-fan'|'custom-css'|'native'}
+ * @returns {'character-roster'|'element-matrix'|'galaxy-map'|'prism-fan'|'celestial-arc'|'constellation-tree'|'floating-silk'|'orbital-halo'|'aurora-stream'|'custom-css'|'native'}
  */
 export function normalizeModelSelectorRenderer(raw) {
   const s = String(raw || '').trim().toLowerCase();
@@ -676,10 +728,20 @@ export function normalizeModelSelectorRenderer(raw) {
     'galaxy-map': 'galaxy-map',
     'official-ms-prism-fan': 'prism-fan',
     'prism-fan': 'prism-fan',
+    'official-ms-celestial-arc': 'celestial-arc',
+    'celestial-arc': 'celestial-arc',
+    'official-ms-constellation-tree': 'constellation-tree',
+    'constellation-tree': 'constellation-tree',
+    'official-ms-floating-silk': 'floating-silk',
+    'floating-silk': 'floating-silk',
+    'official-ms-orbital-halo': 'orbital-halo',
+    'orbital-halo': 'orbital-halo',
+    'official-ms-aurora-stream': 'aurora-stream',
+    'aurora-stream': 'aurora-stream',
     'custom-css': 'custom-css',
     native: 'native',
   };
-  return map[s] || 'character-roster';
+  return map[s] || 'constellation-tree';
 }
 
 /**
@@ -719,7 +781,14 @@ export function matchNativeModelRow(rows, targetItem) {
     const rawEl = r && r.el ? r.el : r;
     const baseAttr = typeof r?.dataModelBase === 'string'
       ? r.dataModelBase
-      : String(rawEl?.querySelector?.('[data-model-base]')?.getAttribute?.('data-model-base') || '');
+      : String(
+          rawEl?.getAttribute?.('data-model-label') ||
+          rawEl?.querySelector?.('[data-model-label]')?.getAttribute?.('data-model-label') ||
+          rawEl?.querySelector?.('[data-testid="model-selector-row-label"]')?.textContent ||
+          rawEl?.getAttribute?.('data-model-base') ||
+          rawEl?.querySelector?.('[data-model-base]')?.getAttribute?.('data-model-base') ||
+          ''
+        );
     const txt = typeof r?.text === 'string'
       ? r.text
       : String(rawEl?.textContent || '').replace(/\s+/g, ' ').trim();
@@ -777,6 +846,7 @@ export function buildHostModelReasoningRuntimeSnippet() {
   const aliasJson = JSON.stringify(LEGACY_MODEL_STYLE_ALIASES);
   const orderJson = JSON.stringify(EFFORT_ORDER);
   const starGemDataUriJson = JSON.stringify(loadReasoningStarGemDataUri());
+  const brandLogoDataUriJson = JSON.stringify(loadBrandLogoDataUri());
   const normalizeStyleCode = normalizeModelReasoningStyle.toString();
   const normalizeMsRendererCode = normalizeModelSelectorRenderer.toString();
   const resolveModelSpriteUrlCode = resolveModelSpriteUrl.toString();
@@ -802,7 +872,7 @@ function initHostModelReasoningEngine(options) {
   const ctx = options || {};
   const INSTANCE_ID = 'mr-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
   const STYLE_ID = 'gemineko-host-model-reasoning-style';
-  const STYLE_VER = '0.9.12-widget-packs-model-selector-v6';
+  const STYLE_VER = '0.9.20-frameless-arc-orbital-distinct';
   const LOCAL_STYLE_KEY = 'gemineko_model_reasoning_style_v2';
   const LOCAL_ALWAYS_ON_KEY = 'gemineko_model_reasoning_always_on_v1';
   const LOCAL_MS_RENDERER_KEY = 'gemineko_model_selector_renderer_v1';
@@ -812,10 +882,12 @@ function initHostModelReasoningEngine(options) {
   const USAGE_METER_CLASS = 'gk-mr-usage-meter';
   const STYLE_META = ${metaJson};
   const MS_RENDERER_META = ${msMetaJson};
+  const FRAMELESS_MS_RENDERERS = new Set(['celestial-arc', 'constellation-tree', 'floating-silk', 'orbital-halo', 'aurora-stream']);
   const GACHA_MODEL_REASONING_POOL = ${poolJson};
   const LEGACY_MODEL_STYLE_ALIASES = ${aliasJson};
   const EFFORT_ORDER = ${orderJson};
   const STAR_GEM_INLINE_URI = ${starGemDataUriJson};
+  const BRAND_LOGO_INLINE_URI = ${brandLogoDataUriJson};
   const STYLE_META_MAP = Object.fromEntries(STYLE_META.map((m) => [m.id, m]));
   const VALID_STYLES = new Set(STYLE_META.map((m) => m.id));
 
@@ -890,14 +962,20 @@ function initHostModelReasoningEngine(options) {
   let silentSwitchFuse = null;
   let lastPopoverLayoutSig = '';
   let modelPopOpen = false;
+  let modelPopPinned = false;
+  let modelHoverCloseTimer = null;
+  let modelCloseAfterPickUntil = 0;
   let bypassNativeTriggerClick = false;
   let harvestingModels = false;
   let hoveredModelKey = '';
   let resonanceModelInfo = null;
   let msShowLeaving = false;
   let msFanIndex = 1;
+  let msOrbitalIndex = 1;
   let cachedNativeModels = [];
   let cachedOrchestratorOptions = [];
+  let cachedApiKeyMode = false;
+  let lastHarvestAt = 0;
   const modelEffortCache = new Map();
   let lastTriggerInfo = {
     modelBaseName: 'Gemini 4 Neon',
@@ -922,6 +1000,13 @@ function initHostModelReasoningEngine(options) {
     if (origin) return origin + '/gemineko-sprites/reasoning-star-gem.png?v=0.9.7';
     if (STAR_GEM_INLINE_URI) return STAR_GEM_INLINE_URI;
     return '';
+  }
+
+  function getBrandLogoSrc() {
+    const passed = typeof ctx.logo === 'string' ? ctx.logo.trim() : '';
+    if (passed) return passed;
+    if (BRAND_LOGO_INLINE_URI) return BRAND_LOGO_INLINE_URI;
+    return getStarGemSrc();
   }
 
   function attachGemFallback(container) {
@@ -1001,7 +1086,8 @@ function initHostModelReasoningEngine(options) {
     const mode = String(cfg?.i18n?.mode || 'auto');
     if (mode === 'off' || mode === 'zh') return false;
     if (mode === 'neko-zh') return true;
-    return String(cfg?.i18n?.autoStyle || 'neko-zh') === 'neko-zh' && isZhUi();
+    const autoStyle = String(cfg?.i18n?.autoChineseStyle || cfg?.i18n?.autoStyle || 'neko-zh');
+    return autoStyle === 'neko-zh' && isZhUi();
   }
 
   function setAttrIfChanged(el, name, value) {
@@ -1072,10 +1158,10 @@ function initHostModelReasoningEngine(options) {
   50% { opacity: 1; }
 }
 @keyframes gkMrStarTwinkle {
-  0%, 100% { transform: translate(-50%, -50%) scale(0.90); opacity: 0.34; }
-  30% { transform: translate(-50%, -50%) scale(1.12); opacity: 0.82; }
-  56% { transform: translate(-50%, -50%) scale(0.95); opacity: 0.48; }
-  78% { transform: translate(-50%, -50%) scale(1.06); opacity: 0.70; }
+  0%, 100% { transform: translate(-50%, -50%) scale(0.94); opacity: 0.68; }
+  30% { transform: translate(-50%, -50%) scale(1.12); opacity: 1; }
+  56% { transform: translate(-50%, -50%) scale(0.98); opacity: 0.78; }
+  78% { transform: translate(-50%, -50%) scale(1.06); opacity: 0.92; }
 }
 @keyframes gkMrRingSpin {
   0% { transform: rotate(0deg); }
@@ -1131,24 +1217,24 @@ function initHostModelReasoningEngine(options) {
   66% { transform: translate(-50%, -50%) scale(0.99); opacity: 0.50; }
 }
 @keyframes gkMrDormantGemBreathe {
-  0%, 100% { transform: scale(0.96); opacity: 0.66; }
-  32% { transform: scale(1.04); opacity: 0.98; }
-  60% { transform: scale(0.98); opacity: 0.76; }
+  0%, 100% { transform: scale(0.97); opacity: 0.88; }
+  32% { transform: scale(1.04); opacity: 1; }
+  60% { transform: scale(0.99); opacity: 0.93; }
 }
 @keyframes gkMrAscendedGemTwinkle {
-  0%, 100% { transform: translateY(0px) scale(0.97); opacity: 0.82; }
-  30% { transform: translateY(-1.8px) scale(1.05); opacity: 1; }
-  60% { transform: translateY(-0.6px) scale(0.99); opacity: 0.88; }
+  0%, 100% { transform: translateY(0px) scale(0.98); opacity: 0.92; }
+  30% { transform: translateY(-1.8px) scale(1.06); opacity: 1; }
+  60% { transform: translateY(-0.6px) scale(1.01); opacity: 0.96; }
 }
 @keyframes gkMrCrossFlareX {
-  0%, 100% { transform: translate(-50%, -50%) scaleX(0.82); opacity: 0.50; }
-  30% { transform: translate(-50%, -50%) scaleX(1.08); opacity: 0.96; }
-  60% { transform: translate(-50%, -50%) scaleX(0.90); opacity: 0.64; }
+  0%, 100% { transform: translate(-50%, -50%) scaleX(0.84); opacity: 0.62; }
+  30% { transform: translate(-50%, -50%) scaleX(1.08); opacity: 1; }
+  60% { transform: translate(-50%, -50%) scaleX(0.92); opacity: 0.76; }
 }
 @keyframes gkMrCrossFlareY {
-  0%, 100% { transform: translate(-50%, -50%) scaleY(0.82); opacity: 0.50; }
-  30% { transform: translate(-50%, -50%) scaleY(1.08); opacity: 0.96; }
-  60% { transform: translate(-50%, -50%) scaleY(0.90); opacity: 0.64; }
+  0%, 100% { transform: translate(-50%, -50%) scaleY(0.84); opacity: 0.62; }
+  30% { transform: translate(-50%, -50%) scaleY(1.08); opacity: 1; }
+  60% { transform: translate(-50%, -50%) scaleY(0.92); opacity: 0.76; }
 }
 @keyframes gkMrAmbStarTwinkle {
   0%, 100% { transform: scale(0.90); opacity: 0.56; }
@@ -1234,7 +1320,7 @@ html[data-gk-theme][data-gk-model-style="horology-vernier"] [data-testid="model-
   flex-shrink: 0 !important;
   user-select: none !important;
   overflow: visible !important;
-  transition: all 0.22s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  transition: transform var(--gk-dur-base, 220ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)), opacity var(--gk-dur-fast, 160ms) ease, background var(--gk-dur-fast, 160ms) ease, border-color var(--gk-dur-fast, 160ms) ease, box-shadow var(--gk-dur-fast, 160ms) ease, color var(--gk-dur-fast, 160ms) ease !important;
 }
 #\${PILL_TRIGGER_ID}:hover,
 #\${PILL_TRIGGER_ID}.is-open {
@@ -1454,7 +1540,7 @@ html[data-gk-motion="off"] #\${PILL_TRIGGER_ID} .gk-mt-const-dot {
 /* ---------- 2. 向上/左侧展开的「0 背板凌空全息 4 范式推理仪」(#gemineko-reasoning-slider-pop) ---------- */
 #\${SLIDER_POP_ID} {
   position: fixed !important;
-  z-index: 2147482800 !important;
+  z-index: var(--gk-z-popover, 2147483610) !important;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif !important;
   user-select: none !important;
   color: #F1F5F9 !important;
@@ -1467,7 +1553,7 @@ html[data-gk-motion="off"] #\${PILL_TRIGGER_ID} .gk-mt-const-dot {
   opacity: 0;
   transform: translateY(6px) scale(0.96);
   pointer-events: none;
-  transition: opacity 0.18s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  transition: opacity var(--gk-dur-fast, 160ms) ease, transform var(--gk-dur-base, 220ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) !important;
 }
 #\${SLIDER_POP_ID}.is-open {
   opacity: 1 !important;
@@ -1511,7 +1597,7 @@ html[data-gk-motion="off"] #\${PILL_TRIGGER_ID} .gk-mt-const-dot {
   line-height: 1 !important;
   font-weight: 700 !important;
   cursor: pointer !important;
-  transition: all 0.16s ease !important;
+  transition: color var(--gk-dur-fast, 160ms) ease, border-color var(--gk-dur-fast, 160ms) ease, background var(--gk-dur-fast, 160ms) ease, box-shadow var(--gk-dur-fast, 160ms) ease, transform var(--gk-dur-fast, 160ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) !important;
 }
 #\${SLIDER_POP_ID} .gk-rn-switcher button:hover {
   color: #fff !important;
@@ -1664,7 +1750,7 @@ html[data-gk-motion="off"] #\${PILL_TRIGGER_ID} .gk-mt-const-dot {
   filter: brightness(1.06) saturate(1.26) drop-shadow(0 0 9px rgba(167, 139, 250, 0.75)) drop-shadow(0 0 4px rgba(56, 189, 248, 0.62)) !important;
 }
 
-/* ==================== 范式 ✧：北斗星穹（经典水平镜像 7 星 6 段纯单链 × 深空观测仪 / 浅色晶钻双态高定） ==================== */
+/* ==================== 范式 ✧：北斗星穹（真 3D 空间坐标投影 × 近粗远细透视星轨 × 深浅双态） ==================== */
 #\${SLIDER_POP_ID}[data-gk-paradigm="constellation"] {
   width: 280px !important;
 }
@@ -1675,6 +1761,7 @@ html[data-gk-motion="off"] #\${PILL_TRIGGER_ID} .gk-mt-const-dot {
   margin: 0 auto !important;
   touch-action: none !important;
   cursor: pointer !important;
+  overflow: visible !important;
 }
 #\${SLIDER_POP_ID} .gk-const-svg {
   position: absolute !important;
@@ -1687,7 +1774,10 @@ html[data-gk-motion="off"] #\${PILL_TRIGGER_ID} .gk-mt-const-dot {
 #\${SLIDER_POP_ID} .gk-const-star-btn {
   appearance: none !important;
   position: absolute !important;
-  transform: translate(-50%, -50%) !important;
+  --gk-p-scale: 1;
+  --gk-p-alpha: 1;
+  transform: translate(-50%, -50%) scale(var(--gk-p-scale, 1)) !important;
+  opacity: var(--gk-p-alpha, 1);
   border: 0 !important;
   background: transparent !important;
   padding: 6px !important;
@@ -1696,7 +1786,7 @@ html[data-gk-motion="off"] #\${PILL_TRIGGER_ID} .gk-mt-const-dot {
   align-items: center !important;
   gap: 3px !important;
   cursor: pointer !important;
-  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  will-change: left, top, transform !important;
 }
 /* 前 3 颗可调四芒星：深空模式采用晶莹棱面冷星辉 + 聚焦星环；浅色模式保持柔和冰蓝-星紫-微粉虹彩 */
 #\${SLIDER_POP_ID} .gk-const-star-core {
@@ -1712,7 +1802,7 @@ html[data-gk-motion="off"] #\${PILL_TRIGGER_ID} .gk-mt-const-dot {
   box-shadow: none !important;
   opacity: 0.58 !important;
   filter: saturate(0.28) brightness(0.84) !important;
-  transition: width 0.24s cubic-bezier(0.22, 1, 0.36, 1), height 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease, transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), filter 0.24s ease !important;
+  transition: opacity var(--gk-dur-base, 220ms) ease, transform var(--gk-dur-base, 220ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)), filter var(--gk-dur-base, 220ms) ease !important;
 }
 #\${SLIDER_POP_ID} .gk-const-star-core::before {
   content: "";
@@ -1895,27 +1985,27 @@ html[data-gk-motion="off"] #\${SLIDER_POP_ID} .gk-const-primary-flare {
 #\${SLIDER_POP_ID} .gk-const-star-btn[data-effort="high"].is-lit .gk-const-lbl { opacity: 1 !important; }
 #\${SLIDER_POP_ID} .gk-const-star-btn:is(.is-current, .is-hover-target) .gk-const-lbl { opacity: 1 !important; }
 
-/* 第 4 颗星（极高 / 天枢星钻）：
- * 深色模式下未选中时收敛为沉静通透月光棱面（26px，微光轻呼吸不抢焦点）；
- * 选中升华（is-primary-ascended）后优雅跃升至 38px 折射星钻 + 轻柔星冕环 + 纤锐十字衍射星芒！ */
+/* 第 4 颗星（极高 / 天枢主星钻）：
+ * 深色模式下未点亮待命态亦保持璀璨通透星辉（30px 晶钻 + 饱满星晕 + 纤细微十字星芒，绝不发灰）；
+ * 选中升华（is-primary-ascended）后光焰再跃升一档至 40px 炽亮星钻 + 64px 星冕环 + 66px 强十字衍射星芒！ */
 #\${SLIDER_POP_ID} .gk-const-star-btn.is-anchor-star .gk-const-gem-wrap {
   position: relative !important;
-  width: 28px !important;
-  height: 28px !important;
+  width: 32px !important;
+  height: 32px !important;
   display: flex !important;
   align-items: center !important;
   justify-content: center !important;
-  opacity: 0.84 !important;
-  transition: width 0.28s cubic-bezier(0.22, 1, 0.36, 1), height 0.28s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.28s ease !important;
+  opacity: 1 !important;
+  transition: transform var(--gk-dur-slow, 280ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)), opacity var(--gk-dur-slow, 280ms) ease !important;
 }
 #\${SLIDER_POP_ID} .gk-const-star-btn.is-anchor-star .gk-const-gem {
   position: relative !important;
   z-index: 2 !important;
-  width: 26px !important;
-  height: 26px !important;
+  width: 28px !important;
+  height: 28px !important;
   object-fit: contain !important;
-  filter: brightness(0.92) saturate(1.08) contrast(1.08) drop-shadow(0 0 5px rgba(99, 102, 241, 0.44)) !important;
-  transition: width 0.28s cubic-bezier(0.22, 1, 0.36, 1), height 0.28s cubic-bezier(0.22, 1, 0.36, 1), filter 0.28s ease !important;
+  filter: brightness(1.16) saturate(1.38) contrast(1.06) drop-shadow(0 0 8px rgba(167, 139, 250, 0.78)) drop-shadow(0 0 16px rgba(99, 102, 241, 0.48)) drop-shadow(0 0 3.5px rgba(125, 211, 252, 0.74)) !important;
+  transition: transform var(--gk-dur-slow, 280ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)), filter var(--gk-dur-slow, 280ms) ease !important;
 }
 #\${SLIDER_POP_ID} .gk-const-primary-flare {
   display: block !important;
@@ -1924,46 +2014,18 @@ html[data-gk-motion="off"] #\${SLIDER_POP_ID} .gk-const-primary-flare {
   top: 50% !important;
   z-index: 1 !important;
   transform: translate(-50%, -50%);
-  width: 31px !important;
-  height: 31px !important;
+  width: 44px !important;
+  height: 44px !important;
   border-radius: 999px !important;
-  background: radial-gradient(circle, rgba(224, 242, 254, 0.26) 0%, rgba(129, 140, 248, 0.16) 48%, transparent 76%) !important;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.56) 0%, rgba(196, 181, 253, 0.36) 28%, rgba(129, 140, 248, 0.24) 52%, rgba(56, 189, 248, 0.10) 70%, transparent 84%) !important;
   pointer-events: none !important;
   will-change: transform, opacity;
   animation: gkMrStarTwinkle 3.85s ease-in-out -1.5s infinite;
-  transition: width 0.28s cubic-bezier(0.22, 1, 0.36, 1), height 0.28s cubic-bezier(0.22, 1, 0.36, 1), background 0.28s ease !important;
+  transition: opacity var(--gk-dur-slow, 280ms) ease, background var(--gk-dur-slow, 280ms) ease, box-shadow var(--gk-dur-slow, 280ms) ease !important;
 }
-#\${SLIDER_POP_ID} .gk-const-star-btn.is-anchor-star.is-hover-target:not(.is-primary-ascended) .gk-const-gem-wrap {
-  opacity: 1 !important;
-}
-#\${SLIDER_POP_ID} .gk-const-star-btn.is-anchor-star.is-hover-target:not(.is-primary-ascended) .gk-const-gem {
-  width: 32px !important;
-  height: 32px !important;
-  filter: brightness(1.02) saturate(1.22) contrast(1.08) drop-shadow(0 0 8px rgba(167, 139, 250, 0.65)) !important;
-}
-#\${SLIDER_POP_ID} .gk-const-star-btn.is-primary-ascended .gk-const-gem-wrap {
-  width: 40px !important;
-  height: 40px !important;
-  opacity: 1 !important;
-}
-#\${SLIDER_POP_ID} .gk-const-star-btn.is-primary-ascended .gk-const-gem {
-  width: 38px !important;
-  height: 38px !important;
-  will-change: transform, opacity !important;
-  animation: gkMrAscendedGemTwinkle 3.2s ease-in-out -0.4s infinite !important;
-  filter: brightness(1.04) saturate(1.26) contrast(1.10) drop-shadow(0 0 9px rgba(168, 85, 247, 0.68)) drop-shadow(0 0 4px rgba(103, 232, 249, 0.62)) !important;
-}
-#\${SLIDER_POP_ID} .gk-const-star-btn.is-primary-ascended .gk-const-primary-flare {
-  width: 52px !important;
-  height: 52px !important;
-  border: 1px solid rgba(196, 181, 253, 0.36) !important;
-  background: radial-gradient(circle, rgba(224, 242, 254, 0.28) 0%, rgba(168, 85, 247, 0.22) 38%, rgba(56, 189, 248, 0.10) 64%, transparent 82%) !important;
-  box-shadow: 0 0 18px -4px rgba(168, 85, 247, 0.46) !important;
-  animation: gkMrStarTwinkle 3.2s ease-in-out -0.4s infinite !important;
-}
-/* 升华主星四向纤锐天文十字衍射星芒（仅升华态呈现，极简克制微呼吸） */
-#\${SLIDER_POP_ID} .gk-const-star-btn.is-primary-ascended .gk-const-gem-wrap::before,
-#\${SLIDER_POP_ID} .gk-const-star-btn.is-primary-ascended .gk-const-gem-wrap::after {
+/* 天枢主星纤细微十字星芒（待命态已自带高级星芒质感，点亮升华后大幅拉长爆发） */
+#\${SLIDER_POP_ID} .gk-const-star-btn.is-anchor-star .gk-const-gem-wrap::before,
+#\${SLIDER_POP_ID} .gk-const-star-btn.is-anchor-star .gk-const-gem-wrap::after {
   content: "";
   position: absolute;
   left: 50%;
@@ -1974,19 +2036,62 @@ html[data-gk-motion="off"] #\${SLIDER_POP_ID} .gk-const-primary-flare {
   pointer-events: none;
   will-change: transform, opacity;
 }
+#\${SLIDER_POP_ID} .gk-const-star-btn.is-anchor-star .gk-const-gem-wrap::before {
+  width: 36px;
+  height: 1.1px;
+  background: linear-gradient(90deg, transparent 0%, rgba(167, 139, 250, 0.52) 28%, rgba(255, 255, 255, 0.88) 50%, rgba(103, 232, 249, 0.52) 72%, transparent 100%);
+  box-shadow: 0 0 5px rgba(167, 139, 250, 0.48);
+  animation: gkMrCrossFlareX 3.85s ease-in-out -1.5s infinite;
+}
+#\${SLIDER_POP_ID} .gk-const-star-btn.is-anchor-star .gk-const-gem-wrap::after {
+  width: 1.1px;
+  height: 36px;
+  background: linear-gradient(180deg, transparent 0%, rgba(103, 232, 249, 0.52) 28%, rgba(255, 255, 255, 0.88) 50%, rgba(167, 139, 250, 0.52) 72%, transparent 100%);
+  box-shadow: 0 0 5px rgba(129, 140, 248, 0.48);
+  animation: gkMrCrossFlareY 3.85s ease-in-out -1.5s infinite;
+}
+#\${SLIDER_POP_ID} .gk-const-star-btn.is-anchor-star.is-hover-target:not(.is-primary-ascended) .gk-const-gem-wrap {
+  opacity: 1 !important;
+}
+#\${SLIDER_POP_ID} .gk-const-star-btn.is-anchor-star.is-hover-target:not(.is-primary-ascended) .gk-const-gem {
+  animation: none !important;
+  transform: scale(1.22) !important;
+  filter: brightness(1.24) saturate(1.48) contrast(1.08) drop-shadow(0 0 11px rgba(192, 132, 252, 0.86)) drop-shadow(0 0 20px rgba(129, 140, 248, 0.58)) drop-shadow(0 0 5px rgba(125, 211, 252, 0.84)) !important;
+}
+#\${SLIDER_POP_ID} .gk-const-star-btn.is-primary-ascended .gk-const-gem-wrap {
+  width: 42px !important;
+  height: 42px !important;
+  opacity: 1 !important;
+}
+#\${SLIDER_POP_ID} .gk-const-star-btn.is-primary-ascended .gk-const-gem {
+  width: 40px !important;
+  height: 40px !important;
+  will-change: transform, opacity !important;
+  animation: gkMrAscendedGemTwinkle 3.0s ease-in-out -0.4s infinite !important;
+  filter: brightness(1.28) saturate(1.54) contrast(1.08) drop-shadow(0 0 12px rgba(232, 121, 249, 0.90)) drop-shadow(0 0 24px rgba(139, 92, 246, 0.72)) drop-shadow(0 0 6px rgba(125, 211, 252, 0.94)) !important;
+}
+#\${SLIDER_POP_ID} .gk-const-star-btn.is-primary-ascended .gk-const-primary-flare {
+  width: 64px !important;
+  height: 64px !important;
+  border: 1px solid rgba(216, 180, 254, 0.52) !important;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.78) 0%, rgba(232, 121, 249, 0.42) 26%, rgba(168, 85, 247, 0.28) 48%, rgba(56, 189, 248, 0.14) 68%, transparent 84%) !important;
+  box-shadow: 0 0 24px -2px rgba(192, 132, 252, 0.68), inset 0 0 14px rgba(224, 242, 254, 0.34) !important;
+  animation: gkMrStarTwinkle 3.0s ease-in-out -0.4s infinite !important;
+}
+/* 升华主星四向爆发天文十字衍射星芒 */
 #\${SLIDER_POP_ID} .gk-const-star-btn.is-primary-ascended .gk-const-gem-wrap::before {
-  width: 54px;
-  height: 1.5px;
-  background: linear-gradient(90deg, transparent 0%, rgba(192, 132, 252, 0.68) 28%, rgba(255, 255, 255, 0.92) 50%, rgba(103, 232, 249, 0.68) 72%, transparent 100%);
-  box-shadow: 0 0 6px rgba(192, 132, 252, 0.62);
-  animation: gkMrCrossFlareX 3.2s ease-in-out -0.4s infinite;
+  width: 66px;
+  height: 1.8px;
+  background: linear-gradient(90deg, transparent 0%, rgba(232, 121, 249, 0.78) 24%, rgba(255, 255, 255, 0.98) 50%, rgba(103, 232, 249, 0.80) 76%, transparent 100%);
+  box-shadow: 0 0 10px rgba(232, 121, 249, 0.82), 0 0 4px rgba(255, 255, 255, 0.90);
+  animation: gkMrCrossFlareX 3.0s ease-in-out -0.4s infinite;
 }
 #\${SLIDER_POP_ID} .gk-const-star-btn.is-primary-ascended .gk-const-gem-wrap::after {
-  width: 1.5px;
-  height: 54px;
-  background: linear-gradient(180deg, transparent 0%, rgba(103, 232, 249, 0.68) 28%, rgba(255, 255, 255, 0.92) 50%, rgba(192, 132, 252, 0.68) 72%, transparent 100%);
-  box-shadow: 0 0 6px rgba(129, 140, 248, 0.62);
-  animation: gkMrCrossFlareY 3.2s ease-in-out -0.4s infinite;
+  width: 1.8px;
+  height: 66px;
+  background: linear-gradient(180deg, transparent 0%, rgba(103, 232, 249, 0.80) 24%, rgba(255, 255, 255, 0.98) 50%, rgba(232, 121, 249, 0.78) 76%, transparent 100%);
+  box-shadow: 0 0 10px rgba(139, 92, 246, 0.82), 0 0 4px rgba(255, 255, 255, 0.90);
+  animation: gkMrCrossFlareY 3.0s ease-in-out -0.4s infinite;
 }
 
 /* 浅色模式下第 4 颗星保留柔和冰透彩钻与清透白晕，确保浅底质感丰盈且不锁死闪烁动画 */
@@ -2034,7 +2139,7 @@ html[data-gk-motion="off"] #\${SLIDER_POP_ID} .gk-const-primary-flare {
   box-shadow: 0 0 10px rgba(139, 92, 246, 0.95);
 }
 
-/* 档位标签：深空清晰锐利银灰 -> 冰白 -> 聚焦纯星白（未选极高不再刺眼压过当前档） */
+/* 档位标签：深空清晰锐利银灰 -> 冰白 -> 聚焦纯星白 */
 #\${SLIDER_POP_ID} .gk-const-lbl {
   position: absolute !important;
   left: 50% !important;
@@ -2117,7 +2222,7 @@ html[data-gk-motion="off"] #\${SLIDER_POP_ID} .gk-const-primary-flare {
   border-radius: 999px !important;
   background: rgba(148, 163, 184, 0.32) !important;
   border: 1.4px solid rgba(203, 213, 225, 0.45) !important;
-  transition: all 0.18s ease !important;
+  transition: transform var(--gk-dur-fast, 160ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)), background var(--gk-dur-fast, 160ms) ease, border-color var(--gk-dur-fast, 160ms) ease, box-shadow var(--gk-dur-fast, 160ms) ease !important;
 }
 #\${SLIDER_POP_ID} .gk-astro-star-btn.is-passed .gk-astro-dot {
   background: #818CF8 !important;
@@ -2125,8 +2230,7 @@ html[data-gk-motion="off"] #\${SLIDER_POP_ID} .gk-const-primary-flare {
   box-shadow: 0 0 8px rgba(129, 140, 248, 0.65) !important;
 }
 #\${SLIDER_POP_ID} .gk-astro-star-btn.is-active .gk-astro-dot {
-  width: 12.5px !important;
-  height: 12.5px !important;
+  transform: scale(1.32) !important;
   background: radial-gradient(circle, #FFFFFF 24%, #A78BFA 66%, #38BDF8 100%) !important;
   border-color: #F8FAFC !important;
   box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.22), 0 0 12px rgba(167, 139, 250, 0.82) !important;
@@ -2193,7 +2297,7 @@ html[data-gk-motion="off"] #\${SLIDER_POP_ID} .gk-const-primary-flare {
   border: 1.25px dashed rgba(148, 163, 184, 0.24) !important;
   background: transparent !important;
   pointer-events: none !important;
-  transition: all 0.22s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  transition: transform var(--gk-dur-base, 220ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)), border-color var(--gk-dur-base, 220ms) ease, box-shadow var(--gk-dur-base, 220ms) ease !important;
 }
 #\${SLIDER_POP_ID} .gk-grav-ring.is-lit {
   border-style: solid !important;
@@ -2273,13 +2377,15 @@ html[data-gk-motion="off"] #\${SLIDER_POP_ID} .gk-const-primary-flare {
   pointer-events: none !important;
 }
 #\${SLIDER_POP_ID} .gk-crys-bridge-fill {
+  width: 100% !important;
   height: 100% !important;
   border-radius: 999px !important;
   background: linear-gradient(90deg, #38BDF8, #818CF8, #C084FC, #F472B6) !important;
   background-size: 200% 100% !important;
   animation: gkMrPrismFlow 3.6s linear infinite !important;
   box-shadow: 0 0 8px rgba(129, 140, 248, 0.68) !important;
-  transition: width 0.2s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  transform-origin: left center !important;
+  transition: transform var(--gk-dur-base, 220ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) !important;
 }
 #\${SLIDER_POP_ID} .gk-crys-node {
   appearance: none !important;
@@ -2308,7 +2414,7 @@ html[data-gk-motion="off"] #\${SLIDER_POP_ID} .gk-const-primary-flare {
   object-fit: contain !important;
   opacity: 0.22;
   filter: grayscale(0.72) brightness(0.62);
-  transition: all 0.22s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  transition: opacity var(--gk-dur-base, 220ms) ease, filter var(--gk-dur-base, 220ms) ease, transform var(--gk-dur-base, 220ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) !important;
 }
 #\${SLIDER_POP_ID} .gk-crys-node.is-lit .gk-crys-gem {
   opacity: 0.94 !important;
@@ -2530,9 +2636,11 @@ html[data-gk-theme]:not([data-gk-model-style="native"]) .\${USAGE_METER_CLASS} .
   background: color-mix(in srgb, var(--foreground) 12%, transparent) !important;
 }
 html[data-gk-theme]:not([data-gk-model-style="native"]) .\${USAGE_METER_CLASS} .gk-mr-um-fill {
+  width: 100% !important;
   height: 100% !important; border-radius: 999px !important;
   background: var(--gk-role-gradient, linear-gradient(90deg, #38BDF8, #8B5CF6, #EC4899)) !important;
-  transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  transform-origin: left center !important;
+  transition: transform var(--gk-dur-slow, 280ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) !important;
 }
 html[data-gk-theme]:not([data-gk-model-style="native"]) .\${USAGE_METER_CLASS}[data-quota="low"] .gk-mr-um-fill {
   background: linear-gradient(90deg, #F59E0B, #EF4444) !important;
@@ -2603,14 +2711,14 @@ html[data-gk-theme][data-gk-model-style="horology-vernier"] body [data-testid="t
 }
 #\${MODEL_POP_ID} {
   position: fixed !important;
-  z-index: 2147482850 !important;
+  z-index: var(--gk-z-popover, 2147483610) !important;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif !important;
   user-select: none !important;
   color: #E2E8F0 !important;
   opacity: 0;
   transform: translateY(8px) scale(0.97);
   pointer-events: none;
-  transition: opacity 0.18s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  transition: opacity var(--gk-dur-fast, 160ms) ease, transform var(--gk-dur-base, 220ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) !important;
 }
 #\${MODEL_POP_ID}.is-open {
   opacity: 1 !important;
@@ -2668,7 +2776,7 @@ html[data-gk-theme][data-gk-model-style="horology-vernier"] body [data-testid="t
   display: inline-flex !important;
   align-items: center !important;
   gap: 3px !important;
-  transition: all 0.16s ease !important;
+  transition: color var(--gk-dur-fast, 160ms) ease, border-color var(--gk-dur-fast, 160ms) ease, background var(--gk-dur-fast, 160ms) ease, box-shadow var(--gk-dur-fast, 160ms) ease, transform var(--gk-dur-fast, 160ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) !important;
 }
 #\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-mini-btn {
   background: rgba(255, 255, 255, 0.84) !important;
@@ -2700,7 +2808,7 @@ html[data-gk-theme][data-gk-model-style="horology-vernier"] body [data-testid="t
   background: rgba(15, 23, 42, 0.56) !important;
   color: rgba(148, 163, 184, 0.82) !important;
   cursor: pointer !important;
-  transition: all 0.15s ease !important;
+  transition: color var(--gk-dur-fast, 160ms) ease, border-color var(--gk-dur-fast, 160ms) ease, background var(--gk-dur-fast, 160ms) ease, box-shadow var(--gk-dur-fast, 160ms) ease !important;
 }
 #\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-eff-pill {
   background: rgba(241, 245, 249, 0.90) !important;
@@ -2857,7 +2965,7 @@ html[data-gk-theme][data-gk-model-style="horology-vernier"] body [data-testid="t
   border-radius: 9px !important;
   border: 1px solid transparent !important;
   cursor: pointer !important;
-  transition: all 0.14s ease !important;
+  transition: background var(--gk-dur-fast, 160ms) ease, border-color var(--gk-dur-fast, 160ms) ease, box-shadow var(--gk-dur-fast, 160ms) ease !important;
 }
 #\${MODEL_POP_ID} .gk-ms-roster-row:hover {
   background: rgba(30, 41, 59, 0.56) !important;
@@ -2906,7 +3014,7 @@ html[data-gk-theme][data-gk-model-style="horology-vernier"] body [data-testid="t
   background: linear-gradient(145deg, rgba(24, 31, 56, 0.68), rgba(15, 20, 38, 0.74)) !important;
   border: 1px solid rgba(148, 163, 184, 0.15) !important;
   cursor: pointer !important;
-  transition: all 0.18s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  transition: transform var(--gk-dur-fast, 160ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)), border-color var(--gk-dur-fast, 160ms) ease, background var(--gk-dur-fast, 160ms) ease, box-shadow var(--gk-dur-fast, 160ms) ease !important;
 }
 #\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-elem-tile {
   background: linear-gradient(145deg, rgba(255, 255, 255, 0.92), rgba(245, 247, 255, 0.86)) !important;
@@ -3018,6 +3126,464 @@ html[data-gk-theme][data-gk-model-style="horology-vernier"] body [data-testid="t
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20), 0 22px 44px -14px color-mix(in srgb, var(--c1, #8B5CF6) 64%, transparent) !important;
 }
 
+/* 无容器模型选择器共通与 5 套新形态（彻底零背板黑盒 · 柔边溶底星钻 Logo · 纯净无工具栏） */
+#\${MODEL_POP_ID}[data-gk-ms-frameless="1"] {
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  padding: 0 !important;
+}
+#\${MODEL_POP_ID}[data-gk-ms-frameless="1"] .gk-ms-fl-stage {
+  position: relative !important;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  overflow: visible !important;
+}
+#\${MODEL_POP_ID}[data-gk-ms-frameless="1"] .gk-ms-fl-stage::before {
+  content: "" !important;
+  position: absolute !important;
+  inset: -52px -68px !important;
+  z-index: 0 !important;
+  pointer-events: none !important;
+  background: radial-gradient(ellipse 54% 52% at 50% 50%, rgba(7, 9, 22, 0.94) 0%, rgba(9, 12, 28, 0.82) 44%, rgba(9, 12, 28, 0.36) 68%, transparent 96%) !important;
+  backdrop-filter: blur(16px) saturate(135%) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(135%) !important;
+  -webkit-mask-image: radial-gradient(ellipse 50% 50% at 50% 50%, #000 0%, #000 44%, rgba(0, 0, 0, 0.72) 66%, transparent 94%) !important;
+  mask-image: radial-gradient(ellipse 50% 50% at 50% 50%, #000 0%, #000 44%, rgba(0, 0, 0, 0.72) 66%, transparent 94%) !important;
+}
+#\${MODEL_POP_ID}[data-gk-ms-frameless="1"][data-gk-mr-scheme="light"] .gk-ms-fl-stage::before {
+  background: radial-gradient(ellipse 54% 52% at 50% 50%, rgba(248, 250, 255, 0.94) 0%, rgba(246, 244, 255, 0.82) 44%, rgba(244, 240, 255, 0.34) 68%, transparent 96%) !important;
+}
+#\${MODEL_POP_ID}[data-gk-ms-frameless="1"] .gk-ms-fl-stage.gk-ms-fl-aurora::before {
+  inset: -34px -52px !important;
+}
+#\${MODEL_POP_ID}[data-gk-ms-frameless="1"] .gk-ms-fl-stage > * {
+  position: relative !important;
+  z-index: 2 !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-corner-actions {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-end !important;
+  gap: 8px !important;
+  margin-top: 2px !important;
+  opacity: 0.42 !important;
+  transition: opacity var(--gk-dur-fast, 160ms) ease !important;
+}
+#\${MODEL_POP_ID}:hover .gk-ms-fl-corner-actions,
+#\${MODEL_POP_ID} .gk-ms-fl-corner-actions:focus-within {
+  opacity: 0.96 !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-native-link {
+  appearance: none !important;
+  border: 0 !important;
+  background: transparent !important;
+  color: rgba(148, 163, 184, 0.85) !important;
+  font-size: 10px !important;
+  font-weight: 700 !important;
+  padding: 2px 5px !important;
+  cursor: pointer !important;
+  white-space: nowrap !important;
+  text-shadow: 0 1px 8px rgba(2, 6, 23, 0.96) !important;
+  transition: color var(--gk-dur-fast, 160ms) ease !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-native-link:hover {
+  color: #FFFFFF !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-native-link {
+  color: rgba(71, 85, 105, 0.82) !important;
+  text-shadow: 0 1px 8px rgba(255, 255, 255, 0.96) !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-native-link:hover {
+  color: #312E81 !important;
+}
+#\${MODEL_POP_ID} .gk-ms-brand-logo-wrap {
+  position: relative !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  pointer-events: none !important;
+}
+#\${MODEL_POP_ID} .gk-ms-brand-logo-halo {
+  position: absolute !important;
+  inset: -18% !important;
+  border-radius: 999px !important;
+  background: radial-gradient(circle, color-mix(in srgb, var(--c1, #8B5CF6) 52%, transparent), color-mix(in srgb, var(--c2, #38BDF8) 20%, transparent) 46%, transparent 72%) !important;
+  filter: blur(18px) !important;
+  opacity: 0.72 !important;
+  pointer-events: none !important;
+}
+#\${MODEL_POP_ID} .gk-ms-brand-logo {
+  position: relative !important;
+  z-index: 2 !important;
+  display: block !important;
+  object-fit: contain !important;
+  -webkit-mask-image: radial-gradient(circle at 50% 50%, #000 44%, rgba(0, 0, 0, 0.72) 60%, transparent 78%) !important;
+  mask-image: radial-gradient(circle at 50% 50%, #000 44%, rgba(0, 0, 0, 0.72) 60%, transparent 78%) !important;
+  mix-blend-mode: lighten !important;
+  filter: drop-shadow(0 0 14px color-mix(in srgb, var(--c1, #8B5CF6) 64%, transparent)) saturate(1.12) !important;
+  animation: gkMsFloatSprite 3.8s ease-in-out infinite !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-brand-logo {
+  mix-blend-mode: normal !important;
+  filter: drop-shadow(0 4px 12px color-mix(in srgb, var(--c1, #8B5CF6) 36%, transparent)) !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-eff-row {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  white-space: nowrap !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-eff-dot {
+  appearance: none !important;
+  border: 0 !important;
+  background: transparent !important;
+  color: rgba(203, 213, 225, 0.70) !important;
+  font-size: 10.5px !important;
+  font-weight: 700 !important;
+  padding: 2px 4px !important;
+  cursor: pointer !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+  white-space: nowrap !important;
+  text-shadow: 0 1px 4px rgba(2, 6, 23, 0.98), 0 0 12px rgba(2, 6, 23, 0.92) !important;
+  transition: color var(--gk-dur-fast, 160ms) ease, transform var(--gk-dur-fast, 160ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)), text-shadow var(--gk-dur-fast, 160ms) ease !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-eff-dot {
+  color: rgba(51, 65, 85, 0.80) !important;
+  text-shadow: 0 1px 8px rgba(255, 255, 255, 0.98) !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-eff-dot:hover {
+  color: #FFFFFF !important;
+  transform: translateY(-1px) !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-eff-dot:hover {
+  color: #312E81 !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-eff-dot.is-on {
+  color: #FFFFFF !important;
+  text-shadow: 0 0 12px var(--c1, #A78BFA), 0 0 4px #FFFFFF !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-eff-dot.is-on {
+  color: #5B21B6 !important;
+  text-shadow: 0 0 10px color-mix(in srgb, var(--c1, #8B5CF6) 45%, transparent) !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-pip {
+  width: 6px !important;
+  height: 6px !important;
+  border-radius: 999px !important;
+  background: currentColor !important;
+  opacity: 0.45 !important;
+  flex-shrink: 0 !important;
+  transition: transform var(--gk-dur-fast, 160ms) ease, opacity var(--gk-dur-fast, 160ms) ease !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-eff-dot.is-on .gk-ms-fl-pip {
+  opacity: 1 !important;
+  transform: scale(1.32) !important;
+  background: linear-gradient(135deg, var(--c1, #8B5CF6), var(--c2, #38BDF8)) !important;
+  box-shadow: 0 0 10px var(--c1, #8B5CF6) !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-quota-pill {
+  appearance: none !important;
+  border: 0 !important;
+  background: transparent !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 5px !important;
+  padding: 2px 4px !important;
+  font-size: 10px !important;
+  font-weight: 700 !important;
+  white-space: nowrap !important;
+  cursor: pointer !important;
+  color: rgba(203, 213, 225, 0.78) !important;
+  text-shadow: 0 1px 4px rgba(2, 6, 23, 0.98), 0 0 12px rgba(2, 6, 23, 0.92) !important;
+  transition: color var(--gk-dur-fast, 160ms) ease !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-quota-pill {
+  color: rgba(51, 65, 85, 0.84) !important;
+  text-shadow: 0 1px 8px rgba(255, 255, 255, 0.98) !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-quota-pill:hover {
+  color: #FFFFFF !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-quota-pill:hover {
+  color: #4C1D95 !important;
+}
+
+/* 新形态 1：⌒ 星穹光弧扇（celestial-arc · 开放式半圆日晷折扇 + 放射扇骨光束） */
+#\${MODEL_POP_ID} .gk-ms-fl-arc {
+  width: 560px !important;
+  max-width: calc(100vw - 36px) !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-arc-canvas {
+  position: relative !important;
+  width: 100% !important;
+  height: 252px !important;
+  background: transparent !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-arc-node {
+  appearance: none !important;
+  border: 0 !important;
+  background: transparent !important;
+  position: absolute !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  padding: 2px 4px !important;
+  color: rgba(226, 232, 240, 0.88) !important;
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+  white-space: nowrap !important;
+  cursor: pointer !important;
+  text-shadow: 0 1px 4px rgba(2, 6, 23, 0.98), 0 0 14px rgba(2, 6, 23, 0.95) !important;
+  transition: transform var(--gk-dur-fast, 160ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)), color var(--gk-dur-fast, 160ms) ease, text-shadow var(--gk-dur-fast, 160ms) ease !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-arc-node {
+  color: #1E293B !important;
+  text-shadow: 0 1px 10px rgba(255, 255, 255, 0.98) !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-arc-node:is(:hover, .is-focus, .is-selected) {
+  color: #FFFFFF !important;
+  text-shadow: 0 0 14px var(--c1, #A78BFA), 0 1px 4px rgba(2, 6, 23, 0.98) !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-arc-node:is(:hover, .is-focus, .is-selected) {
+  color: #4C1D95 !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-orb {
+  width: 20px !important;
+  height: 20px !important;
+  border-radius: 999px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  font-size: 9px !important;
+  font-weight: 900 !important;
+  color: #FFFFFF !important;
+  background: radial-gradient(circle at 32% 32%, #FFFFFF 0%, var(--c1, #8B5CF6) 54%, var(--c2, #38BDF8) 100%) !important;
+  box-shadow: 0 0 12px color-mix(in srgb, var(--c1, #8B5CF6) 76%, transparent) !important;
+  flex-shrink: 0 !important;
+}
+
+/* 新形态 2：✶ 星座跃迁光树（constellation-tree） */
+#\${MODEL_POP_ID} .gk-ms-fl-tree {
+  width: 530px !important;
+  max-width: calc(100vw - 36px) !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-tree-canvas {
+  position: relative !important;
+  width: 100% !important;
+  height: 266px !important;
+  background: transparent !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-tree-node {
+  appearance: none !important;
+  border: 0 !important;
+  background: transparent !important;
+  position: absolute !important;
+  transform: translate(-50%, -50%) !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  padding: 3px 6px !important;
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+  color: rgba(226, 232, 240, 0.88) !important;
+  white-space: nowrap !important;
+  cursor: pointer !important;
+  text-shadow: 0 1px 4px rgba(2, 6, 23, 0.98), 0 0 14px rgba(2, 6, 23, 0.95) !important;
+  transition: transform var(--gk-dur-fast, 160ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)), color var(--gk-dur-fast, 160ms) ease !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-tree-node {
+  color: #1E293B !important;
+  text-shadow: 0 1px 10px rgba(255, 255, 255, 0.98) !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-tree-node:is(:hover, .is-focus, .is-selected) {
+  color: #FFFFFF !important;
+  transform: translate(-50%, -50%) scale(1.08) !important;
+  text-shadow: 0 0 14px var(--c1, #A78BFA), 0 1px 4px rgba(2, 6, 23, 0.98) !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-tree-node:is(:hover, .is-focus, .is-selected) {
+  color: #4C1D95 !important;
+}
+
+/* 新形态 3：〰 悬浮光丝阶梯（floating-silk） */
+#\${MODEL_POP_ID} .gk-ms-fl-silk {
+  width: 500px !important;
+  max-width: calc(100vw - 36px) !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-silk-stage {
+  position: relative !important;
+  display: grid !important;
+  grid-template-columns: 142px 1fr !important;
+  gap: 20px !important;
+  align-items: center !important;
+  padding: 6px 4px !important;
+  background: transparent !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-silk-row {
+  position: relative !important;
+  padding: 6px 4px 7px !important;
+  cursor: pointer !important;
+  color: rgba(203, 213, 225, 0.80) !important;
+  text-shadow: 0 1px 4px rgba(2, 6, 23, 0.98), 0 0 14px rgba(2, 6, 23, 0.95) !important;
+  transition: color var(--gk-dur-fast, 160ms) ease, transform var(--gk-dur-fast, 160ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-silk-row {
+  color: #334155 !important;
+  text-shadow: 0 1px 10px rgba(255, 255, 255, 0.98) !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-silk-row:is(:hover, .is-focus, .is-selected) {
+  color: #FFFFFF !important;
+  transform: translateX(4px) !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-silk-row:is(:hover, .is-focus, .is-selected) {
+  color: #3B0764 !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-silk-row.is-focus::after {
+  content: "" !important;
+  position: absolute !important;
+  left: 4px !important;
+  right: 12px !important;
+  bottom: 0 !important;
+  height: 1.5px !important;
+  border-radius: 999px !important;
+  background: linear-gradient(90deg, var(--c1, #EC4899), var(--c2, #38BDF8), transparent) !important;
+  box-shadow: 0 0 12px var(--c1, #EC4899) !important;
+}
+
+/* 新形态 4：◎ 环轨星穹舞台（orbital-halo · 强 3D -14° 倾斜土星双环 + 前后穿插景深公转） */
+#\${MODEL_POP_ID} .gk-ms-fl-orbital {
+  width: 560px !important;
+  max-width: calc(100vw - 36px) !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-orbital-canvas {
+  position: relative !important;
+  width: 100% !important;
+  height: 258px !important;
+  background: transparent !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-sat {
+  appearance: none !important;
+  border: 0 !important;
+  background: transparent !important;
+  position: absolute !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  gap: 3px !important;
+  cursor: pointer !important;
+  color: rgba(226, 232, 240, 0.90) !important;
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  white-space: nowrap !important;
+  text-shadow: 0 1px 4px rgba(2, 6, 23, 0.98), 0 0 14px rgba(2, 6, 23, 0.95) !important;
+  transition: transform var(--gk-dur-base, 220ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)), opacity var(--gk-dur-fast, 160ms) ease, color var(--gk-dur-fast, 160ms) ease !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-sat {
+  color: #1E293B !important;
+  text-shadow: 0 1px 10px rgba(255, 255, 255, 0.98) !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-sat:is(:hover, .is-focus, .is-selected) {
+  color: #FFFFFF !important;
+  text-shadow: 0 0 14px var(--c1, #A78BFA), 0 1px 4px rgba(2, 6, 23, 0.98) !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-sat:is(:hover, .is-focus, .is-selected) {
+  color: #4C1D95 !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-step-btn {
+  appearance: none !important;
+  border: 0 !important;
+  background: transparent !important;
+  color: rgba(203, 213, 225, 0.72) !important;
+  font-size: 15px !important;
+  font-weight: 800 !important;
+  line-height: 1 !important;
+  padding: 2px 6px !important;
+  cursor: pointer !important;
+  transition: color var(--gk-dur-fast, 160ms) ease, transform var(--gk-dur-fast, 160ms) ease !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-step-btn:hover {
+  color: #FFFFFF !important;
+  transform: scale(1.18) !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-step-btn {
+  color: #475569 !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-step-btn:hover {
+  color: #4C1D95 !important;
+}
+
+/* 新形态 5：≈ 横向极光光羽带（aurora-stream） */
+#\${MODEL_POP_ID} .gk-ms-fl-aurora {
+  width: 580px !important;
+  max-width: calc(100vw - 28px) !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-aurora-canvas {
+  position: relative !important;
+  padding: 2px 4px 4px !important;
+  background: transparent !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-aurora-bloom {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 14px !important;
+  margin-bottom: 6px !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-aurora-wave {
+  position: relative !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+  padding: 10px 4px 2px !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-aurora-wave::before {
+  content: "" !important;
+  position: absolute !important;
+  left: 4% !important;
+  right: 4% !important;
+  top: 2px !important;
+  height: 1.5px !important;
+  border-radius: 999px !important;
+  background: linear-gradient(90deg, transparent, #38BDF8, var(--c1, #A855F7), #EC4899, transparent) !important;
+  box-shadow: 0 0 14px color-mix(in srgb, var(--c1, #A855F7) 68%, transparent) !important;
+  pointer-events: none !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-aurora-chip {
+  appearance: none !important;
+  border: 0 !important;
+  background: transparent !important;
+  color: rgba(226, 232, 240, 0.82) !important;
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+  padding: 4px 9px !important;
+  border-radius: 999px !important;
+  cursor: pointer !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 5px !important;
+  white-space: nowrap !important;
+  text-shadow: 0 1px 4px rgba(2, 6, 23, 0.98), 0 0 12px rgba(2, 6, 23, 0.94) !important;
+  transition: transform var(--gk-dur-fast, 160ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)), color var(--gk-dur-fast, 160ms) ease, text-shadow var(--gk-dur-fast, 160ms) ease !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-aurora-chip {
+  color: #334155 !important;
+  text-shadow: 0 1px 10px rgba(255, 255, 255, 0.98) !important;
+}
+#\${MODEL_POP_ID} .gk-ms-fl-aurora-chip:is(:hover, .is-focus, .is-selected) {
+  color: #FFFFFF !important;
+  transform: translateY(-2px) !important;
+  text-shadow: 0 0 14px var(--c1, #38BDF8), 0 1px 4px rgba(2, 6, 23, 0.98) !important;
+}
+#\${MODEL_POP_ID}[data-gk-mr-scheme="light"] .gk-ms-fl-aurora-chip:is(:hover, .is-focus, .is-selected) {
+  color: #3B0764 !important;
+}
+
 /* 动效关闭收敛 */
 html[data-gk-motion="off"] #\${SLIDER_POP_ID} .gk-rn-starfield,
 html[data-gk-motion="off"] #\${SLIDER_POP_ID} .gk-astro-gem,
@@ -3025,8 +3591,25 @@ html[data-gk-motion="off"] #\${SLIDER_POP_ID} .gk-grav-gem,
 html[data-gk-motion="off"] #\${SLIDER_POP_ID} .gk-crys-bridge-fill,
 html[data-gk-motion="off"] #\${PILL_TRIGGER_ID} .gk-mt-orb::after,
 html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-sprite-img,
+html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-brand-logo,
 html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
   animation: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  #\${PILL_TRIGGER_ID},
+  #\${PILL_TRIGGER_ID} *,
+  #\${SLIDER_POP_ID},
+  #\${SLIDER_POP_ID} *,
+  #\${SLIDER_POP_ID} *::before,
+  #\${SLIDER_POP_ID} *::after,
+  #\${MODEL_POP_ID},
+  #\${MODEL_POP_ID} *,
+  .\${USAGE_METER_CLASS} *,
+  [data-testid="model-selector-trigger"],
+  [data-testid="thinking-collapsible-trigger"]::after {
+    animation: none !important;
+    transition: none !important;
+  }
 }
 \`;
   }
@@ -3071,6 +3654,11 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     sliderPinned = false;
     sliderAutoOpenedByModelPop = false;
     modelPopOpen = false;
+    modelPopPinned = false;
+    if (modelHoverCloseTimer) {
+      clearTimeout(modelHoverCloseTimer);
+      modelHoverCloseTimer = null;
+    }
     resonanceModelInfo = null;
     hoveredModelKey = '';
     lastPopoverLayoutSig = '';
@@ -3080,6 +3668,8 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
         boundTriggerEl.removeEventListener('mousedown', onModelTriggerCapturePointerDown, true);
         boundTriggerEl.removeEventListener('click', onModelTriggerCaptureClick, true);
         boundTriggerEl.removeEventListener('click', onBoundTriggerClick);
+        boundTriggerEl.removeEventListener('mouseenter', onModelTriggerMouseEnter);
+        boundTriggerEl.removeEventListener('mouseleave', onModelTriggerMouseLeave);
         boundTriggerEl.removeAttribute('data-gk-mr-trigger-bound');
         boundTriggerEl.removeAttribute('data-gk-mr-bypass');
       } catch {}
@@ -3298,6 +3888,8 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
           boundTriggerEl.removeEventListener('mousedown', onModelTriggerCapturePointerDown, true);
           boundTriggerEl.removeEventListener('click', onModelTriggerCaptureClick, true);
           boundTriggerEl.removeEventListener('click', onBoundTriggerClick);
+          boundTriggerEl.removeEventListener('mouseenter', onModelTriggerMouseEnter);
+          boundTriggerEl.removeEventListener('mouseleave', onModelTriggerMouseLeave);
         } catch {}
       }
       trigger.setAttribute('data-gk-mr-trigger-bound', '1');
@@ -3305,6 +3897,8 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
       trigger.addEventListener('mousedown', onModelTriggerCapturePointerDown, true);
       trigger.addEventListener('click', onModelTriggerCaptureClick, true);
       trigger.addEventListener('click', onBoundTriggerClick);
+      trigger.addEventListener('mouseenter', onModelTriggerMouseEnter);
+      trigger.addEventListener('mouseleave', onModelTriggerMouseLeave);
       boundTriggerEl = trigger;
     }
   }
@@ -3410,62 +4004,245 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     setAttrIfChanged(pop, 'data-dock', layout.dock);
   }
 
+  // 北斗星穹真 3D 空间坐标（以舞台中心 134,58 为原点；z > 0 更靠近观察者，z < 0 深入深空）
+  // 7 颗星沿空间前后折返穿梭，使连线呈现真实的 3D 空间路径而非 2D 平面折线
+  const CONST_3D_CENTER = { x: 134, y: 58 };
+  const CONST_3D_FOCAL = 280;
+  const CONST_3D_NODES = [
+    { x: 30, y: 62, z: -48, kind: 'amb', ambIdx: 0 },
+    { x: 48, y: 96, z: -20, kind: 'amb', ambIdx: 1 },
+    { x: 106, y: 92, z: -4, kind: 'slot', slotIdx: 0 },
+    { x: 122, y: 66, z: 26, kind: 'slot', slotIdx: 1 },
+    { x: 162, y: 48, z: -24, kind: 'slot', slotIdx: 2 },
+    { x: 208, y: 32, z: 42, kind: 'slot', slotIdx: 3 },
+    { x: 248, y: 46, z: -38, kind: 'amb', ambIdx: 2 },
+  ];
+  const CONST_3D_DUST = [
+    { x: 16, y: 24, z: -88, r: 0.9, op: 0.34 },
+    { x: 76, y: 32, z: -72, r: 1.1, op: 0.42 },
+    { x: 94, y: 18, z: -92, r: 0.8, op: 0.28 },
+    { x: 146, y: 88, z: -68, r: 1.0, op: 0.36 },
+    { x: 194, y: 80, z: -84, r: 0.85, op: 0.32 },
+    { x: 254, y: 22, z: -76, r: 1.15, op: 0.44 },
+  ];
+  const const3dCam = {
+    yaw: 0,
+    pitch: 0,
+    targetYaw: 0,
+    targetPitch: 0,
+    hovering: false,
+    rafId: 0,
+  };
+
+  function isConst3dReducedMotion() {
+    try {
+      if (document.documentElement?.getAttribute?.('data-gk-motion') === 'off') return true;
+      return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+    } catch {
+      return false;
+    }
+  }
+
+  function projectConst3dPoint(pt, yawDeg, pitchDeg) {
+    const yaw = (yawDeg * Math.PI) / 180;
+    const pitch = (pitchDeg * Math.PI) / 180;
+    const cy = Math.cos(yaw);
+    const sy = Math.sin(yaw);
+    const cp = Math.cos(pitch);
+    const sp = Math.sin(pitch);
+
+    const dx0 = pt.x - CONST_3D_CENTER.x;
+    const dy0 = pt.y - CONST_3D_CENTER.y;
+    const dz0 = pt.z || 0;
+
+    const x1 = dx0 * cy + dz0 * sy;
+    const z1 = -dx0 * sy + dz0 * cy;
+    const y2 = dy0 * cp - z1 * sp;
+    const z2 = dy0 * sp + z1 * cp;
+
+    const scale = CONST_3D_FOCAL / Math.max(120, CONST_3D_FOCAL - z2);
+    const x = CONST_3D_CENTER.x + x1 * scale;
+    const y = CONST_3D_CENTER.y + y2 * scale;
+    const depthNorm = Math.max(0, Math.min(1, (z2 + 60) / 110));
+    return { x, y, z: z2, scale, depthNorm };
+  }
+
+  function buildTaperedEdgePoints(p0, p1, halfW) {
+    const dx = p1.x - p0.x;
+    const dy = p1.y - p0.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len;
+    const ny = dx / len;
+    const w0 = halfW * Math.pow(p0.scale, 1.7);
+    const w1 = halfW * Math.pow(p1.scale, 1.7);
+    return \`\${(p0.x + nx * w0).toFixed(1)},\${(p0.y + ny * w0).toFixed(1)} \${(p1.x + nx * w1).toFixed(1)},\${(p1.y + ny * w1).toFixed(1)} \${(p1.x - nx * w1).toFixed(1)},\${(p1.y - ny * w1).toFixed(1)} \${(p0.x - nx * w0).toFixed(1)},\${(p0.y - ny * w0).toFixed(1)}\`;
+  }
+
+  function syncConst3dDom(pop, yawDeg, pitchDeg) {
+    if (!pop) return;
+    const stage = pop.querySelector?.('.gk-const-stage');
+    if (!stage) return;
+    const projNodes = CONST_3D_NODES.map((n) => projectConst3dPoint(n, yawDeg, pitchDeg));
+
+    const edgeEls = stage.querySelectorAll?.('[data-const-edge-idx]') || [];
+    for (const el of edgeEls) {
+      const idx = Number(el.getAttribute('data-const-edge-idx'));
+      if (!Number.isFinite(idx) || idx < 0 || idx >= projNodes.length - 1) continue;
+      const p0 = projNodes[idx];
+      const p1 = projNodes[idx + 1];
+      const hw = Number(el.getAttribute('data-const-edge-hw'));
+      if (el.tagName && el.tagName.toLowerCase() === 'polygon' && Number.isFinite(hw) && hw > 0) {
+        el.setAttribute('points', buildTaperedEdgePoints(p0, p1, hw));
+      } else {
+        el.setAttribute('x1', p0.x.toFixed(1));
+        el.setAttribute('y1', p0.y.toFixed(1));
+        el.setAttribute('x2', p1.x.toFixed(1));
+        el.setAttribute('y2', p1.y.toFixed(1));
+      }
+    }
+
+    const ambEls = stage.querySelectorAll?.('[data-const-amb]') || [];
+    for (const el of ambEls) {
+      const aIdx = Number(el.getAttribute('data-const-amb'));
+      const nodeIdx = aIdx === 0 ? 0 : (aIdx === 1 ? 1 : 6);
+      const p = projNodes[nodeIdx];
+      if (!p) continue;
+      el.setAttribute('transform', \`translate(\${p.x.toFixed(1)}, \${p.y.toFixed(1)}) scale(\${p.scale.toFixed(3)})\`);
+      el.setAttribute('opacity', (0.52 + p.depthNorm * 0.48).toFixed(2));
+    }
+
+    const dustEls = stage.querySelectorAll?.('[data-const-dust]') || [];
+    for (const el of dustEls) {
+      const dIdx = Number(el.getAttribute('data-const-dust'));
+      const d = CONST_3D_DUST[dIdx];
+      if (!d) continue;
+      const p = projectConst3dPoint(d, yawDeg, pitchDeg);
+      el.setAttribute('cx', p.x.toFixed(1));
+      el.setAttribute('cy', p.y.toFixed(1));
+    }
+
+    const slotEls = stage.querySelectorAll?.('[data-const-slot]') || [];
+    for (const el of slotEls) {
+      const sIdx = Number(el.getAttribute('data-const-slot'));
+      const p = projNodes[sIdx + 2];
+      if (!p) continue;
+      if (el.style) {
+        el.style.left = \`\${p.x.toFixed(1)}px\`;
+        el.style.top = \`\${p.y.toFixed(1)}px\`;
+        el.style.zIndex = String(Math.round(p.z + 100));
+        if (typeof el.style.setProperty === 'function') {
+          el.style.setProperty('--gk-p-scale', p.scale.toFixed(3));
+          el.style.setProperty('--gk-p-alpha', (0.76 + p.depthNorm * 0.24).toFixed(2));
+        }
+      }
+    }
+  }
+
+  function stopConst3dLoop() {
+    if (const3dCam.rafId && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(const3dCam.rafId);
+    }
+    const3dCam.rafId = 0;
+  }
+
+  function startConst3dLoop() {
+    if (const3dCam.rafId || typeof requestAnimationFrame !== 'function') return;
+    const tick = (now) => {
+      const3dCam.rafId = 0;
+      const pop = document.getElementById(SLIDER_POP_ID);
+      if (stopped || !sliderPopOpen || !pop || !pop.isConnected || resolveStyle() !== 'constellation') {
+        return;
+      }
+      if (isConst3dReducedMotion()) {
+        if (const3dCam.yaw !== 0 || const3dCam.pitch !== 0) {
+          const3dCam.yaw = 0;
+          const3dCam.pitch = 0;
+          syncConst3dDom(pop, 0, 0);
+        }
+        return;
+      }
+      if (!const3dCam.hovering) {
+        const t = (now || Date.now()) * 0.001;
+        // 极度克制的宇宙空间微呼吸（仅 ±3.2° / ±2.0°），让 3D 路径自然呈现纵深视差
+        const3dCam.targetYaw = Math.sin(t * 0.62) * 3.2;
+        const3dCam.targetPitch = Math.cos(t * 0.44) * 2.0;
+      }
+      const ease = const3dCam.hovering ? 0.13 : 0.06;
+      const3dCam.yaw += (const3dCam.targetYaw - const3dCam.yaw) * ease;
+      const3dCam.pitch += (const3dCam.targetPitch - const3dCam.pitch) * ease;
+      syncConst3dDom(pop, const3dCam.yaw, const3dCam.pitch);
+      const3dCam.rafId = requestAnimationFrame(tick);
+    };
+    const3dCam.rafId = requestAnimationFrame(tick);
+  }
+
   function buildConstellationHtml(levels, activeIdx, activeEffort, hoverIdx, zh, gemSrc, scheme = 'dark') {
     const isDark = scheme !== 'light';
     const count = Math.max(1, levels.length);
     const displayIdx = hoverIdx >= 0 ? hoverIdx : activeIdx;
     const isFourSlot = count >= 4;
-    // 经典北斗七星严格左右水平镜像（从左到右 7 颗星，一颗连一颗，绝不多连）：
-    // M0(左勺口) -> M1(左勺底) -> [S0 低] -> [S1 中] -> [S2 高] -> [S3 极高 · 最高点] -> M2(最右末梢，略低于 S3)
-    const m0 = { x: 30, y: 62, r: isDark ? 2.1 : 3.2 };
-    const m1 = { x: 48, y: 96, r: isDark ? 2.3 : 3.5 };
-    const m2 = { x: 248, y: 46, r: isDark ? 2.1 : 3.2 };
-    const slots = [
-      { x: 106, y: 92 }, // 原第 5 颗镜像：低
-      { x: 122, y: 66 }, // 原第 4 颗镜像：中
-      { x: 162, y: 48 }, // 原第 3 颗镜像：高
-      { x: 208, y: 32 }, // 原第 2 颗镜像：极高（全北斗最高点，深色收敛待命 -> 激活升华主星）
+    // 首帧按基准视角 (0, 0) 生成确定性模板以保证 stageSig 稳定，写入 DOM 后由 syncConst3dDom 瞬时对齐当前 3D 视角
+    const curYaw = 0;
+    const curPitch = 0;
+    const projNodes = CONST_3D_NODES.map((n) => projectConst3dPoint(n, curYaw, curPitch));
+    const ambRad = [isDark ? 2.1 : 3.2, isDark ? 2.3 : 3.5, isDark ? 2.1 : 3.2];
+    const ambNodes = [
+      { ...projNodes[0], r: ambRad[0], ambIdx: 0 },
+      { ...projNodes[1], r: ambRad[1], ambIdx: 1 },
+      { ...projNodes[6], r: ambRad[2], ambIdx: 2 },
     ];
-    const chain = [m0, m1, slots[0], slots[1], slots[2], slots[3], m2];
+    const slots = [projNodes[2], projNodes[3], projNodes[4], projNodes[5]];
     const isPrimaryAscended = isFourSlot && displayIdx >= 3;
     const allThreeLit = displayIdx >= 2;
 
-    const edgesSvg = chain.slice(0, -1).map((p0, i) => {
-      const p1 = chain[i + 1];
-      // i=0: M0-M1(伴星); i=1: M1-S0(低); i=2: S0-S1(中); i=3: S1-S2(高); i=4: S2-S3(极高/高共鸣); i=5: S3-M2(伴星末梢)
+    // 6 段真 3D 空间星轨：点亮边采用近粗远细的透视梯形光束，一眼呈现 Z 轴前后穿梭路径
+    const edgesSvg = projNodes.slice(0, -1).map((p0, i) => {
+      const p1 = projNodes[i + 1];
       const isAmbientEdge = i === 0 || i === 5;
       const lit = isAmbientEdge
         ? true
         : (i === 4 ? (isFourSlot ? displayIdx >= 3 : allThreeLit) : displayIdx >= i - 1);
+      const avgDepth = (p0.depthNorm + p1.depthNorm) * 0.5;
 
       if (isDark) {
         if (!lit) {
-          return \`<line x1="\${p0.x}" y1="\${p0.y}" x2="\${p1.x}" y2="\${p1.y}" stroke="rgba(148, 163, 184, 0.24)" stroke-width="1.05" stroke-dasharray="2.4 3.4" stroke-linecap="round" />\`;
+          const dimOp = (0.18 + avgDepth * 0.16).toFixed(2);
+          return \`<line data-const-edge-idx="\${i}" x1="\${p0.x.toFixed(1)}" y1="\${p0.y.toFixed(1)}" x2="\${p1.x.toFixed(1)}" y2="\${p1.y.toFixed(1)}" stroke="rgba(148, 163, 184, \${dimOp})" stroke-width="\${(0.95 * ((p0.scale + p1.scale) * 0.5)).toFixed(2)}" stroke-dasharray="2.4 3.4" stroke-linecap="round" />\`;
         }
         if (isAmbientEdge && !isPrimaryAscended) {
-          return \`<line x1="\${p0.x}" y1="\${p0.y}" x2="\${p1.x}" y2="\${p1.y}" stroke="rgba(129, 140, 248, 0.36)" stroke-width="1.15" opacity="0.82" stroke-linecap="round" />\`;
+          const ambHw = 0.62;
+          return \`<polygon data-const-edge-idx="\${i}" data-const-edge-hw="\${ambHw}" points="\${buildTaperedEdgePoints(p0, p1, ambHw)}" fill="rgba(129, 140, 248, 0.36)" opacity="\${(0.58 + avgDepth * 0.30).toFixed(2)}" />\`;
         }
         const coreGrad = isPrimaryAscended ? 'url(#gkConstSuperDark)' : 'url(#gkConstLitDark)';
-        const glowOp = isPrimaryAscended ? '0.34' : '0.22';
-        const coreW = isPrimaryAscended ? '1.75' : '1.45';
+        const glowOp = isPrimaryAscended ? '0.32' : '0.22';
+        const glowHw = 2.05;
+        const coreHw = isPrimaryAscended ? 0.92 : 0.78;
         return \`
-          <line x1="\${p0.x}" y1="\${p0.y}" x2="\${p1.x}" y2="\${p1.y}" stroke="\${coreGrad}" stroke-width="4.2" opacity="\${glowOp}" stroke-linecap="round" />
-          <line x1="\${p0.x}" y1="\${p0.y}" x2="\${p1.x}" y2="\${p1.y}" stroke="\${coreGrad}" stroke-width="\${coreW}" opacity="0.96" stroke-linecap="round" />
+          <polygon data-const-edge-idx="\${i}" data-const-edge-hw="\${glowHw}" points="\${buildTaperedEdgePoints(p0, p1, glowHw)}" fill="\${coreGrad}" opacity="\${glowOp}" />
+          <polygon data-const-edge-idx="\${i}" data-const-edge-hw="\${coreHw}" points="\${buildTaperedEdgePoints(p0, p1, coreHw)}" fill="\${coreGrad}" opacity="0.96" />
         \`;
       }
 
-      const stroke = lit
-        ? (isPrimaryAscended ? 'url(#gkConstSuperLight)' : (isAmbientEdge ? 'rgba(124, 58, 237, 0.48)' : 'url(#gkConstLitLight)'))
-        : 'rgba(124, 58, 237, 0.22)';
-      const sw = isPrimaryAscended ? 2.4 : (lit ? (isAmbientEdge ? 1.5 : 2.1) : 1.2);
-      const op = lit ? (isAmbientEdge && !isPrimaryAscended ? '0.78' : '0.96') : '0.50';
-      return \`<line x1="\${p0.x}" y1="\${p0.y}" x2="\${p1.x}" y2="\${p1.y}" stroke="\${stroke}" stroke-width="\${sw}" opacity="\${op}" stroke-linecap="round" />\`;
+      if (!lit) {
+        return \`<line data-const-edge-idx="\${i}" x1="\${p0.x.toFixed(1)}" y1="\${p0.y.toFixed(1)}" x2="\${p1.x.toFixed(1)}" y2="\${p1.y.toFixed(1)}" stroke="rgba(124, 58, 237, 0.22)" stroke-width="1.2" opacity="0.50" stroke-linecap="round" />\`;
+      }
+      const fill = isPrimaryAscended ? 'url(#gkConstSuperLight)' : (isAmbientEdge ? 'rgba(124, 58, 237, 0.48)' : 'url(#gkConstLitLight)');
+      const hw = isPrimaryAscended ? 1.2 : (isAmbientEdge ? 0.78 : 1.05);
+      const op = isAmbientEdge && !isPrimaryAscended ? '0.78' : '0.96';
+      return \`<polygon data-const-edge-idx="\${i}" data-const-edge-hw="\${hw}" points="\${buildTaperedEdgePoints(p0, p1, hw)}" fill="\${fill}" opacity="\${op}" />\`;
     }).join('');
 
-    const ambientSvg = [m0, m1, m2].map((a, idx) => (
-      isDark
+    const dustCol = isDark ? '#C7D2FE' : '#8B5CF6';
+    const depthDustSvg = CONST_3D_DUST.map((d, idx) => {
+      const p = projectConst3dPoint(d, curYaw, curPitch);
+      return \`<circle data-const-dust="\${idx}" cx="\${p.x.toFixed(1)}" cy="\${p.y.toFixed(1)}" r="\${d.r}" fill="\${dustCol}" opacity="\${d.op}" />\`;
+    }).join('');
+
+    const ambientSvg = ambNodes.map((a, idx) => {
+      const op = (0.52 + a.depthNorm * 0.48).toFixed(2);
+      return isDark
         ? \`
-          <g transform="translate(\${a.x}, \${a.y})">
+          <g data-const-amb="\${idx}" transform="translate(\${a.x.toFixed(1)}, \${a.y.toFixed(1)}) scale(\${a.scale.toFixed(3)})" opacity="\${op}">
             <g class="gk-const-amb-star gk-const-amb-\${idx}">
               <circle class="gk-const-amb-halo" cx="0" cy="0" r="\${a.r + 3.0}" fill="rgba(129, 140, 248, 0.16)" />
               <path class="gk-const-amb-spark" d="M 0 -5.2 L 0.55 -0.55 L 5.2 0 L 0.55 0.55 L 0 5.2 L -0.55 0.55 L -5.2 0 L -0.55 -0.55 Z" fill="rgba(224, 242, 254, 0.78)" />
@@ -3475,7 +4252,7 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
           </g>
         \`
         : \`
-          <g transform="translate(\${a.x}, \${a.y})">
+          <g data-const-amb="\${idx}" transform="translate(\${a.x.toFixed(1)}, \${a.y.toFixed(1)}) scale(\${a.scale.toFixed(3)})" opacity="\${op}">
             <g class="gk-const-amb-star gk-const-amb-\${idx}">
               <circle class="gk-const-amb-halo" cx="0" cy="0" r="\${a.r + 3.4}" fill="rgba(167, 139, 250, 0.20)" />
               <path class="gk-const-amb-spark" d="M 0 -5.6 L 0.65 -0.65 L 5.6 0 L 0.65 0.65 L 0 5.6 L -0.65 0.65 L -5.6 0 L -0.65 -0.65 Z" fill="rgba(139, 92, 246, 0.62)" />
@@ -3483,8 +4260,8 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
               <circle cx="0" cy="0" r="0.85" fill="#FFFFFF" opacity="0.95" />
             </g>
           </g>
-        \`
-    )).join('');
+        \`;
+    }).join('');
 
     // 深色模式按星等梯度分配专属冷星青 -> 电光星蓝紫 -> 星曜紫晶；未点亮态收敛为静谧冷钢蓝
     const darkPalettes = [
@@ -3512,8 +4289,11 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
       const stops = isDark ? (lit ? (darkPalettes[idx] || darkPalettes[2]) : darkDimStops) : lightStops;
       const strokeCol = isDark ? (lit ? 'rgba(241, 245, 249, 0.62)' : 'rgba(148, 163, 184, 0.34)') : 'rgba(255, 255, 255, 0.88)';
       const coreOp = isDark ? (lit ? '0.92' : '0.32') : '0.98';
+      const pScale = pt.scale.toFixed(3);
+      const pAlpha = (0.76 + pt.depthNorm * 0.24).toFixed(2);
+      const zIdx = Math.round(pt.z + 100);
       return \`
-        <button type="button" class="gk-const-star-btn \${cls}" data-effort="\${lv}" style="left:\${pt.x}px;top:\${pt.y}px;">
+        <button type="button" class="gk-const-star-btn \${cls}" data-effort="\${lv}" data-const-slot="\${idx}" style="left:\${pt.x.toFixed(1)}px;top:\${pt.y.toFixed(1)}px;z-index:\${zIdx};--gk-p-scale:\${pScale};--gk-p-alpha:\${pAlpha};">
           <span class="gk-const-star-core">
             <svg class="gk-const-star-svg" viewBox="0 0 32 32" aria-hidden="true">
               <defs>
@@ -3540,7 +4320,7 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
       \`;
     }).join('');
 
-    // 第 4 颗星（原第 2 颗镜像，全北斗最高点）：深色待命态克制收晕不抢焦点；点亮极高后升华为璀璨深空主星！
+    // 第 4 颗星（原第 2 颗镜像，全北斗最高点且位于最前景 Z=+42）：深色待命态克制收晕不抢焦点；点亮极高后升华为璀璨深空主星！
     const anchorPt = slots[3];
     const anchorEffort = isFourSlot ? levels[3] : '';
     const anchorCls = [
@@ -3549,9 +4329,12 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
       (isFourSlot && hoverIdx === 3) ? 'is-hover-target' : '',
     ].filter(Boolean).join(' ');
     const anchorLabel = isFourSlot ? formatEffortLabel(anchorEffort, zh) : '';
+    const anchorScale = anchorPt.scale.toFixed(3);
+    const anchorAlpha = (0.76 + anchorPt.depthNorm * 0.24).toFixed(2);
+    const anchorZIdx = Math.round(anchorPt.z + 100);
     const anchorHtml = isFourSlot
       ? \`
-        <button type="button" class="gk-const-star-btn \${anchorCls}" data-effort="\${anchorEffort}" style="left:\${anchorPt.x}px;top:\${anchorPt.y}px;">
+        <button type="button" class="gk-const-star-btn \${anchorCls}" data-effort="\${anchorEffort}" data-const-slot="3" style="left:\${anchorPt.x.toFixed(1)}px;top:\${anchorPt.y.toFixed(1)}px;z-index:\${anchorZIdx};--gk-p-scale:\${anchorScale};--gk-p-alpha:\${anchorAlpha};">
           <span class="gk-const-gem-wrap">
             <span class="gk-const-primary-flare"></span>
             <img class="gk-const-gem" src="\${gemSrc}" alt="" draggable="false" />
@@ -3560,8 +4343,9 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
         </button>
       \`
       : \`
-        <span class="gk-const-star-btn is-anchor-star" style="left:\${anchorPt.x}px;top:\${anchorPt.y}px;pointer-events:none;">
+        <span class="gk-const-star-btn is-anchor-star" data-const-slot="3" style="left:\${anchorPt.x.toFixed(1)}px;top:\${anchorPt.y.toFixed(1)}px;z-index:\${anchorZIdx};--gk-p-scale:\${anchorScale};--gk-p-alpha:\${anchorAlpha};pointer-events:none;">
           <span class="gk-const-gem-wrap">
+            <span class="gk-const-primary-flare"></span>
             <img class="gk-const-gem" src="\${gemSrc}" alt="" draggable="false" />
           </span>
         </span>
@@ -3620,6 +4404,7 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
       <div class="gk-const-stage" data-stage="constellation" data-scheme="\${isDark ? 'dark' : 'light'}">
         <svg class="gk-const-svg" viewBox="0 0 268 108">
           <defs>\${defsSvg}</defs>
+          <g class="gk-const-dust">\${depthDustSvg}</g>
           <g class="gk-const-edges">\${edgesSvg}</g>
           \${ambientSvg}
         </svg>
@@ -3765,7 +4550,7 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     }).join('');
     return \`
       <div class="gk-crys-stage" data-stage="crystal" data-scheme="\${isDark ? 'dark' : 'light'}">
-        <div class="gk-crys-bridge"><div class="gk-crys-bridge-fill" style="width:\${bridgePct.toFixed(1)}%"></div></div>
+        <div class="gk-crys-bridge"><div class="gk-crys-bridge-fill" style="transform:scaleX(\${(Math.max(0, Math.min(100, bridgePct)) / 100).toFixed(4)})"></div></div>
         \${nodesHtml}
       </div>
     \`;
@@ -3806,6 +4591,10 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     if (bodyEl && bodyEl.dataset.sig !== stageSig) {
       bodyEl.innerHTML = stageHtml;
       bodyEl.dataset.sig = stageSig;
+      if (style === 'constellation') {
+        const reduced = isConst3dReducedMotion();
+        syncConst3dDom(pop, reduced ? 0 : const3dCam.yaw, reduced ? 0 : const3dCam.pitch);
+      }
     }
 
     if (footEl) {
@@ -3819,6 +4608,8 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     }
 
     syncActiveStyleButtons(style);
+    if (sliderPopOpen && style === 'constellation') startConst3dLoop();
+    else stopConst3dLoop();
     if (forceWave) emitMagneticWave(pop, 50, 56);
   }
 
@@ -3836,10 +4627,13 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     positionSliderPopover(true);
     pop.classList.add('is-open');
     if (pill) pill.classList.add('is-open');
+    if (resolveStyle() === 'constellation') startConst3dLoop();
   }
 
   function closeSliderPopover() {
     cancelHoverClose();
+    stopConst3dLoop();
+    const3dCam.hovering = false;
     sliderPopOpen = false;
     sliderPinned = false;
     sliderAutoOpenedByModelPop = false;
@@ -3944,8 +4738,8 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
       const r = el.getBoundingClientRect();
       if (r.width < 90 || r.height < 36) continue;
       if (el.querySelector('[role="menu"], [role="listbox"]') && el.getAttribute('role') !== 'menu' && el.getAttribute('role') !== 'listbox') continue;
-      const rows = [...el.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], [data-radix-collection-item], button')];
-      if (rows.length >= 2) out.push({ el, rows, rect: r });
+      const rows = [...el.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], [data-radix-collection-item], [data-testid="model-selector-item"], [data-testid="model-selector-orchestrator"], [data-testid="model-selector-effort-option"], [data-testid="model-selector-plan-locked-item"], button')];
+      if (rows.length >= 1) out.push({ el, rows, rect: r });
     }
     return out;
   }
@@ -3953,7 +4747,13 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
   function findOpenModelMenus() {
     const all = findOpenMenus();
     if (all.length <= 1) return all;
-    const isModelMenu = (m) => m.rows.some((r) => Boolean(r.querySelector?.('[data-model-base]') || classifyModelFamily(extractSpacedText(r))));
+    const isModelMenu = (m) => m.rows.some((r) => Boolean(
+      r.hasAttribute?.('data-model-label') ||
+      r.querySelector?.('[data-model-label], [data-model-base]') ||
+      r.getAttribute?.('data-testid') === 'model-selector-item' ||
+      r.getAttribute?.('data-testid') === 'model-selector-orchestrator' ||
+      classifyModelFamily(extractSpacedText(r))
+    ));
     const matched = all.filter(isModelMenu);
     return matched.length > 0 ? matched : all;
   }
@@ -3961,11 +4761,38 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
   function extractNativeRowBaseName(row) {
     if (!row) return '';
     try {
+      const selfLabel = String(row.getAttribute?.('data-model-label') || '').trim();
+      if (selfLabel) return selfLabel;
+      const labelEl = row.querySelector?.('[data-model-label]');
+      const labelAttr = String(labelEl?.getAttribute?.('data-model-label') || '').trim();
+      if (labelAttr) return labelAttr;
+      const rowLabelEl = row.querySelector?.('[data-testid="model-selector-row-label"]');
+      const rowLabelTxt = String(rowLabelEl?.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (rowLabelTxt) return rowLabelTxt;
+      const selfBase = String(row.getAttribute?.('data-model-base') || '').trim();
+      if (selfBase) return selfBase;
       const baseEl = row.querySelector?.('[data-model-base]');
       const attr = String(baseEl?.getAttribute?.('data-model-base') || '').trim();
       if (attr) return attr;
     } catch {}
     return '';
+  }
+
+  function extractNativeRowEffort(row, exactOnly = false) {
+    if (!row) return '';
+    try {
+      const selfEff = String(row.getAttribute?.('data-effort') || '').trim();
+      if (selfEff) {
+        const hit = classifyEffortLevel(selfEff, true);
+        if (hit) return hit;
+      }
+      const nestedEff = String(row.querySelector?.('[data-effort]')?.getAttribute?.('data-effort') || '').trim();
+      if (nestedEff) {
+        const hit = classifyEffortLevel(nestedEff, true);
+        if (hit) return hit;
+      }
+    } catch {}
+    return classifyEffortLevel(extractSpacedText(row), exactOnly);
   }
 
   function activateNativeMenuRow(row) {
@@ -4169,7 +4996,7 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
         const subMenu = await openNativeSubMenuForRow(
           mainMenu,
           targetRow,
-          (m) => m.rows.some((r) => Boolean(classifyEffortLevel(extractSpacedText(r), true) || classifyEffortLevel(extractSpacedText(r), false))),
+          (m) => m.rows.some((r) => Boolean(extractNativeRowEffort(r, true) || extractNativeRowEffort(r, false))),
           isAborted,
         );
         if (isAborted() || !subMenu) return;
@@ -4177,8 +5004,7 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
         const detected = [];
         let hitRow = null;
         for (const r of subMenu.rows) {
-          const t = extractSpacedText(r);
-          const lv = classifyEffortLevel(t, true) || classifyEffortLevel(t, false);
+          const lv = extractNativeRowEffort(r, true) || extractNativeRowEffort(r, false);
           if (lv) {
             if (!detected.includes(lv)) detected.push(lv);
             if (lv === targetEffort) hitRow = r;
@@ -4241,14 +5067,14 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
       const local = localStorage.getItem(LOCAL_MS_RENDERER_KEY);
       if (local) return normalizeModelSelectorRenderer(local);
     } catch {}
-    return 'character-roster';
+    return 'constellation-tree';
   }
 
   function persistModelSelectorRenderer(nextRenderer) {
     const clean = normalizeModelSelectorRenderer(nextRenderer);
     try { localStorage.setItem(LOCAL_MS_RENDERER_KEY, clean); } catch {}
     const meta = MS_RENDERER_META.find((m) => m.id === clean) || MS_RENDERER_META[0];
-    const nextPackId = meta.packId || 'official-ms-character-roster';
+    const nextPackId = meta.packId || 'official-ms-constellation-tree';
     const curSlots = { ...(cfg.widgetSlots || {}), 'model-selector': nextPackId };
     const curPacks = { ...(cfg.activeWidgetPacks || {}) };
     curPacks['model-selector'] = { ...(curPacks['model-selector'] || {}), id: nextPackId, slot: 'model-selector', renderer: clean };
@@ -4312,9 +5138,11 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     const isHydrogen = /hydrogen/i.test(low);
     const isArgon = /argon/i.test(low);
     const isFlash = /flash/i.test(low);
+    const isGemini31Pro = /gemini\\s*3\\.1\\s*pro/i.test(low);
     const isGpt = family === 'gpt';
-    const leaving = raw?.tag === 'leaving' || isArgon || isFlash;
-    const locked = Boolean(raw?.locked || isOrchestrator || /\((?:minimal|low|medium|high|max)\)/i.test(baseName) || /gpt-oss/i.test(low));
+    const planLocked = Boolean(raw?.planLocked);
+    const leaving = raw?.tag === 'leaving' || isArgon || isFlash || isGemini31Pro;
+    const locked = Boolean(planLocked || raw?.locked || isOrchestrator || /\\((?:minimal|low|medium|high|max)\\)/i.test(baseName) || /gpt-oss/i.test(low));
     const levels = locked
       ? [raw?.effort || (isOrchestrator ? 'high' : 'medium')]
       : getAvailableLevelsForModel({ modelBaseName: baseName, effort: raw?.effort || 'medium', isOrchestrator });
@@ -4332,7 +5160,9 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
         symbol: '👑', atomic: 'AUTO', short: '编排总管',
         sub: '星桥自动调度', group: '编排总管',
         c1: '#EC4899', c2: '#8B5CF6', c3: '#38BDF8',
-        tagline: '双子舰桥总控 · 自动拆解并分派最适模型',
+        tagline: raw?.orchPlannerText
+          ? ('当前规划：' + String(raw.orchPlannerText))
+          : '双子舰桥总控 · 自动拆解并分派最适模型',
         sprite: 'neko-queen.png', stats: { speed: 78, brain: 96, code: 94 },
         pos: { x: 50, y: 46, r: 16 },
       };
@@ -4364,13 +5194,24 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
         pos: { x: 24, y: 70, r: 8.5 },
       };
     } else if (isFlash) {
+      const flashVerMatch = baseName.match(/(\\d+(?:\\.\\d+)?)\\s*flash/i);
+      const flashVer = flashVerMatch ? flashVerMatch[1] : '3.8';
       meta = {
-        symbol: 'Fl', atomic: '3.8', short: '3.8 Flash',
+        symbol: 'Fl', atomic: flashVer, short: flashVer + ' Flash',
         sub: '即将退场极速', group: '即将退场',
         c1: '#F59E0B', c2: '#FDE047', c3: '#FB923C',
-        tagline: '上代极速轻量侦察 · 即将功成身退',
+        tagline: 'Gemini ' + flashVer + ' 极速轻量版本 · 低延迟快响应',
         sprite: 'neon-idle.png', stats: { speed: 97, brain: 74, code: 76 },
         pos: { x: 14, y: 54, r: 8.5 },
+      };
+    } else if (isGemini31Pro) {
+      meta = {
+        symbol: 'Pr', atomic: '3.1', short: '3.1 Pro',
+        sub: '经典深度旗舰', group: leaving ? '即将退场' : 'Gemini 元素系',
+        c1: '#6366F1', c2: '#38BDF8', c3: '#A855F7',
+        tagline: 'Gemini 3.1 Pro · 稳健长程推理与编码',
+        sprite: 'carbon-idle.png', stats: { speed: 72, brain: 91, code: 90 },
+        pos: { x: 34, y: 56, r: 9.5 },
       };
     } else if (isOpus) {
       meta = {
@@ -4423,11 +5264,15 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
       rawName: raw?.rawName || baseName,
       family,
       isOrchestrator,
+      planLocked,
+      orchPlannerText: String(raw?.orchPlannerText || ''),
       effort: isSelected ? (previewEffort || lastTriggerInfo?.effort || raw?.effort || 'medium') : (raw?.effort || (isNeon ? 'high' : 'medium')),
       tag: raw?.tag || '',
       leaving,
       locked,
-      lockReason: isOrchestrator ? '自动调度规划与执行' : (locked ? '固定推理档位' : ''),
+      lockReason: planLocked
+        ? '当前方案暂未解锁 · 需升级订阅'
+        : (isOrchestrator ? '自动调度规划与执行' : (locked ? '固定推理档位' : '')),
       levels,
       selected: isSelected,
       ...meta,
@@ -4487,6 +5332,9 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
       const gearBtn = \`<button type="button" class="gk-ms-eff-pill" data-ms-open-usage="1" title="打开模型与编排设置（可同时配置代码执行模型）">⚙ \${zh ? '执行模型' : 'Exec'}</button>\`;
       return \`<div style="\${wrapStyle}">\${chips}\${gearBtn}</div>\`;
     }
+    if (item.planLocked) {
+      return \`<div style="font-size:10px;color:#F59E0B;font-weight:700;\${alignCenter ? 'text-align:center;margin-top:6px;' : ''}">🔒 \${escapeMsHtml(item.lockReason)}</div>\`;
+    }
     if (item.locked) {
       return \`<div style="font-size:10px;opacity:0.72;\${alignCenter ? 'text-align:center;margin-top:6px;' : ''}">🔒 \${escapeMsHtml(item.lockReason)}</div>\`;
     }
@@ -4496,7 +5344,7 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
   }
 
   function getModelCatalog() {
-    const source = cachedNativeModels.length >= 2 ? cachedNativeModels : DEFAULT_MODEL_CATALOG;
+    const source = cachedNativeModels.length >= 1 ? cachedNativeModels : DEFAULT_MODEL_CATALOG;
     return source.map((item, idx) => enrichModelCatalogItem(item, idx));
   }
 
@@ -4504,7 +5352,9 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     const act = typeof ctx.getActivity === 'function' ? (ctx.getActivity() || {}) : {};
     const qc = window.__geminekoVoice?.getQuotaContextState?.() || null;
     const quotaState = String(qc?.quotaState || act.quotaState || 'ok');
-    const quotaRemainingPct = Number.isFinite(Number(qc?.quotaRemainingPct)) ? Math.max(0, Math.min(100, Math.round(Number(qc.quotaRemainingPct)))) : null;
+    const rawPct = qc?.quotaRemainingPct;
+    const hasFinitePct = rawPct !== null && rawPct !== undefined && rawPct !== '' && Number.isFinite(Number(rawPct));
+    const quotaRemainingPct = hasFinitePct ? Math.max(0, Math.min(100, Math.round(Number(rawPct)))) : null;
     const rawCtxRatio = Number.isFinite(Number(qc?.contextRatio)) && Number(qc.contextRatio) > 0
       ? Number(qc.contextRatio)
       : (Number.isFinite(Number(act.tokenRatio)) && Number(act.tokenRatio) > 0
@@ -4529,18 +5379,43 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     };
   }
 
+  function buildApiKeyNoticeBanner(catalog, zh, isDark) {
+    if (!cachedApiKeyMode) return '';
+    const hasOrch = Array.isArray(catalog) && catalog.some((m) => m.isOrchestrator);
+    if (hasOrch) return '';
+    return \`
+      <div style="margin-top:6px;padding:6px 9px;border-radius:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:10.5px;background:\${isDark ? 'rgba(245,158,11,0.12)' : 'rgba(245,158,11,0.10)'};border:1px solid \${isDark ? 'rgba(251,191,36,0.34)' : 'rgba(217,119,6,0.34)'};color:\${isDark ? '#FDE68A' : '#92400E'};">
+        <span style="min-width:0;line-height:1.35;">🔑 \${zh ? '当前为 Gemini API Key 直连模式：官方已自动隐藏编排模式、Claude/GPT 与配额' : 'Using Gemini API key: Orchestrator, Claude/GPT & Usage are hidden by Antigravity'}</span>
+        <button type="button" class="gk-ms-mini-btn" data-ms-manage-api-key="1" style="flex-shrink:0;white-space:nowrap;">\${zh ? '管理 Key ›' : 'API Key ›'}</button>
+      </div>
+    \`;
+  }
+
   function buildQuotaSummary() {
     const info = resolveLiveQuotaAndContext();
+    const zh = isZhUi();
     const neko = isNekoZh();
+    const hasQuotaPct = info.quotaRemainingPct !== null;
+    if (cachedApiKeyMode && !hasQuotaPct) {
+      return \`
+        <div class="gk-ms-quota" data-ms-manage-api-key="1" title="\${zh ? '点击管理 Gemini API Key（切回官方账号配额可恢复编排模式）' : 'Manage Gemini API Key'}">
+          <span style="display:inline-flex;align-items:center;gap:6px;font-weight:700;white-space:nowrap;">
+            <span style="width:7px;height:7px;border-radius:999px;background:#F59E0B;box-shadow:0 0 8px #F59E0B;"></span>
+            <span>🔑 \${zh ? 'Gemini API Key 模式' : 'Gemini API Key Mode'}</span>
+          </span>
+          <div class="gk-ms-quota-bar"><div class="gk-ms-quota-fill" style="width:\${info.ctxPct}%;"></div></div>
+          <span style="opacity:0.78;font-weight:700;white-space:nowrap;">\${info.ctxPct > 0 ? \`上下文 \${info.ctxPct}% · \` : ''}\${zh ? '管理 Key ›' : 'Manage ›'}</span>
+        </div>
+      \`;
+    }
     const dotCol = info.quotaState === 'low' ? '#F59E0B' : '#10B981';
     const baseText = info.quotaState === 'low'
       ? (neko ? '猫粮告急' : '配额偏紧')
       : (info.quotaState === 'reset' ? (neko ? '猫粮满血 ✨' : '配额已重置') : (neko ? '猫粮充足' : '配额良好'));
     const text = info.planLabel ? \`\${baseText} · \${info.planLabel}\` : baseText;
-    const hasQuotaPct = info.quotaRemainingPct !== null;
     const barPct = hasQuotaPct
-      ? Math.max(4, Math.min(100, 100 - info.quotaRemainingPct))
-      : (info.quotaState === 'low' ? Math.max(info.ctxPct, 88) : info.ctxPct);
+      ? (info.quotaRemainingPct <= 0 ? 0 : Math.max(4, Math.min(100, info.quotaRemainingPct)))
+      : (info.quotaState === 'low' ? 12 : info.ctxPct);
     const rightText = hasQuotaPct
       ? \`余 \${info.quotaRemainingPct}% · 详情 ›\`
       : \`上下文 \${info.ctxPct}% · 详情 ›\`;
@@ -4678,7 +5553,7 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
           <div class="gk-ms-roster-row\${m.selected ? ' is-selected' : ''}" data-ms-key="\${escapeMsHtml(m.key)}" style="--c1:\${m.c1};opacity:\${m.leaving && !m.selected ? '0.68' : '1'};">
             <span class="gk-ms-sym">\${m.symbol}</span>
             <span style="flex:1;min-width:0;font-size:12px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">\${escapeMsHtml(m.baseName)}</span>
-            <span style="font-size:10px;font-weight:700;padding:1px 6px;border-radius:999px;background:\${m.c1}22;color:\${isDark ? '#E2E8F0' : m.c1};">\${m.locked ? (m.isOrchestrator ? '自动' : '固定') : formatEffortLabel(m.effort, zh)}</span>
+            <span style="font-size:10px;font-weight:700;padding:1px 6px;border-radius:999px;background:\${m.c1}22;color:\${isDark ? '#E2E8F0' : m.c1};">\${m.planLocked ? '需升级' : (m.locked ? (m.isOrchestrator ? '自动' : '固定') : formatEffortLabel(m.effort, zh))}</span>
             \${m.selected ? \`<span style="font-size:11px;font-weight:900;color:\${m.c1};">✓</span>\` : ''}
           </div>
         \`).join('')}
@@ -4694,6 +5569,7 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
           </div>
           <div style="display:flex;flex-direction:column;justify-content:space-between;min-width:0;">
             <div class="gk-ms-roster-list">\${rowsHtml}</div>
+            \${buildApiKeyNoticeBanner(catalog, zh, isDark)}
             \${buildQuotaSummary()}
           </div>
         </div>
@@ -4769,6 +5645,7 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
         \${orchHtml}
         <div class="gk-ms-elem-grid">\${tilesHtml}</div>
         \${leavingHtml}
+        \${buildApiKeyNoticeBanner(catalog, zh, isDark)}
         \${buildQuotaSummary()}
       </div>
     \`;
@@ -4828,6 +5705,7 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
             </div>
             <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">\${effBtns}</div>
           </div>
+          \${buildApiKeyNoticeBanner(catalog, zh, isDark)}
           \${buildQuotaSummary()}
         </div>
       </div>
@@ -4884,7 +5762,379 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
           </div>
           <div style="display:flex;align-items:center;gap:4px;">\${effBtns}</div>
         </div>
+        \${buildApiKeyNoticeBanner(catalog, zh, resolveColorScheme() !== 'light')}
         \${buildQuotaSummary()}
+      </div>
+    \`;
+  }
+
+  function getFramelessCatalogModels(catalog) {
+    const primary = catalog.filter((m) => !m.leaving);
+    const raw = (msShowLeaving || primary.length < 3) ? [...catalog] : [...primary];
+    return raw.sort((a, b) => Number(Boolean(b.isOrchestrator)) - Number(Boolean(a.isOrchestrator)));
+  }
+
+  function buildBrandLogoHtml(activeItem, sizePx = 76) {
+    const logoSrc = getBrandLogoSrc();
+    return \`
+      <div class="gk-ms-brand-logo-wrap" style="width:\${sizePx}px;height:\${sizePx}px;--c1:\${activeItem.c1};--c2:\${activeItem.c2};">
+        <div class="gk-ms-brand-logo-halo"></div>
+        \${logoSrc
+          ? \`<img class="gk-ms-brand-logo" src="\${escapeMsHtml(logoSrc)}" alt="Gemineko" draggable="false" style="width:\${sizePx}px;height:\${sizePx}px;" />\`
+          : \`<span style="position:relative;z-index:2;font-size:\${Math.round(sizePx * 0.42)}px;font-weight:900;color:\${activeItem.c1};text-shadow:0 0 18px \${activeItem.c1};">✦</span>\`}
+      </div>
+    \`;
+  }
+
+  function buildFramelessCornerLinksHtml(zh, hasLeaving = false) {
+    const leaveBtn = hasLeaving
+      ? \`<button type="button" class="gk-ms-fl-native-link" data-ms-toggle-leaving="1" title="\${zh ? '展开/折叠即将退场模型' : 'Toggle legacy models'}">\${msShowLeaving ? (zh ? '收起旧版' : 'Hide') : (zh ? '+旧版' : '+Legacy')}</button>\`
+      : '';
+    return \`
+      <div class="gk-ms-fl-corner-actions">
+        \${leaveBtn}
+        <button type="button" class="gk-ms-fl-native-link" data-ms-open-native="1" title="临时呼出原生模型列表">↺ \${zh ? '原生' : 'Native'}</button>
+      </div>
+    \`;
+  }
+
+  function buildFramelessEffortDotsHtml(item, zh, compact = false) {
+    if (item.isOrchestrator) {
+      const planners = getOrchestratorPlanners().slice(0, compact ? 2 : 3);
+      return \`
+        <div class="gk-ms-fl-eff-row" style="--c1:\${item.c1};--c2:\${item.c2};justify-content:center;">
+          \${planners.map((pl) => \`
+            <button type="button" class="gk-ms-fl-eff-dot\${pl.selected ? ' is-on' : ''}" data-ms-pick-planner="\${escapeMsHtml(pl.rawText)}" title="切换编排规划模型：\${escapeMsHtml(pl.rawText)}">
+              <span class="gk-ms-fl-pip"></span>
+              <span>\${escapeMsHtml(pl.label)}</span>
+            </button>
+          \`).join('')}
+          <button type="button" class="gk-ms-fl-eff-dot" data-ms-open-usage="1" title="执行模型与编排设置">⚙</button>
+        </div>
+      \`;
+    }
+    if (item.planLocked || item.locked) {
+      return \`<span style="font-size:10px;font-weight:700;opacity:0.74;white-space:nowrap;">🔒 \${escapeMsHtml(item.lockReason)}</span>\`;
+    }
+    return \`
+      <div class="gk-ms-fl-eff-row" style="--c1:\${item.c1};--c2:\${item.c2};">
+        \${item.levels.map((lv) => \`
+          <button type="button" class="gk-ms-fl-eff-dot\${item.selected && item.effort === lv ? ' is-on' : ''}" data-ms-pick-key="\${escapeMsHtml(item.key)}" data-ms-pick-eff="\${lv}">
+            <span class="gk-ms-fl-pip"></span>
+            <span>\${formatEffortLabel(lv, zh)}</span>
+          </button>
+        \`).join('')}
+      </div>
+    \`;
+  }
+
+  function buildFramelessQuotaFilamentHtml(zh) {
+    const info = resolveLiveQuotaAndContext();
+    const hasQuotaPct = info.quotaRemainingPct !== null;
+    if (cachedApiKeyMode && !hasQuotaPct) {
+      return \`
+        <button type="button" class="gk-ms-fl-quota-pill" data-ms-manage-api-key="1" title="\${zh ? '管理 Gemini API Key' : 'Manage Gemini API Key'}">
+          <span style="width:5px;height:5px;border-radius:999px;background:#F59E0B;box-shadow:0 0 6px #F59E0B;flex-shrink:0;"></span>
+          <span>🔑 API Key ›</span>
+        </button>
+      \`;
+    }
+    const dotCol = info.quotaState === 'low' ? '#F59E0B' : '#10B981';
+    const plan = info.planLabel || (isNekoZh() ? '猫粮' : '配额');
+    const tail = hasQuotaPct ? \`\${info.quotaRemainingPct}%\` : \`\${info.ctxPct}%\`;
+    return \`
+      <button type="button" class="gk-ms-fl-quota-pill" data-ms-open-usage="1" title="查看模型配额与用量详情">
+        <span style="width:5px;height:5px;border-radius:999px;background:\${dotCol};box-shadow:0 0 6px \${dotCol};flex-shrink:0;"></span>
+        <span>\${escapeMsHtml(plan)} · \${tail} ›</span>
+      </button>
+    \`;
+  }
+
+  /* 无容器方案 1：⌒ 星穹光弧扇（celestial-arc · 开放式 160° 上半圆日晷折扇 + 放射扇骨光束） */
+  function buildMsCelestialArcHtml(catalog, activeItem, zh, isDark) {
+    const list = getFramelessCatalogModels(catalog);
+    const hasLeaving = catalog.some((m) => m.leaving);
+    const count = Math.max(1, list.length);
+    const cx = 280;
+    const cy = 226;
+    const radius = 186;
+
+    const rays = [];
+    const nodesHtml = list.map((m, idx) => {
+      const t = count === 1 ? 0.5 : idx / (count - 1);
+      const deg = 166 - t * 152;
+      const rad = (deg * Math.PI) / 180;
+      const sx = cx + Math.cos(rad) * radius;
+      const sy = cy - Math.sin(rad) * radius;
+      const leftPct = (sx / 560) * 100;
+      const topPct = (sy / 252) * 100;
+      const focus = activeItem.key === m.key;
+      const isTopCrown = deg >= 72 && deg <= 108;
+      const isLeftWing = deg > 108;
+      const tf = isTopCrown
+        ? 'translate(-50%, -100%)'
+        : (isLeftWing ? 'translate(calc(-100% + 10px), -50%)' : 'translate(-10px, -50%)');
+      rays.push({ sx, sy, focus, col: m.c1 });
+      const orbHtml = \`<span class="gk-ms-fl-orb" style="--c1:\${m.c1};--c2:\${m.c2};">\${m.isOrchestrator ? '✦' : escapeMsHtml(m.symbol)}</span>\`;
+      const lblHtml = \`<span>\${escapeMsHtml(m.isOrchestrator ? (zh ? '总管编排' : 'AUTO') : m.short)}\${m.selected ? ' ✓' : ''}</span>\`;
+      return \`
+        <button type="button" class="gk-ms-fl-arc-node\${focus ? ' is-focus' : ''}\${m.selected ? ' is-selected' : ''}" data-ms-key="\${escapeMsHtml(m.key)}" style="left:\${leftPct.toFixed(1)}%;top:\${topPct.toFixed(1)}%;transform:\${tf}\${focus ? ' scale(1.07)' : ''};flex-direction:\${isTopCrown ? 'column-reverse' : 'row'};--c1:\${m.c1};">
+          \${isLeftWing ? (lblHtml + orbHtml) : (orbHtml + lblHtml)}
+        </button>
+      \`;
+    }).join('');
+
+    const raysSvg = rays.map((r) => \`
+      <line x1="\${cx}" y1="\${cy}" x2="\${r.sx.toFixed(1)}" y2="\${r.sy.toFixed(1)}"
+        stroke="\${r.focus ? r.col : (isDark ? 'rgba(148,163,184,0.22)' : 'rgba(99,102,241,0.20)')}"
+        stroke-width="\${r.focus ? 1.8 : 1}"
+        stroke-opacity="\${r.focus ? 0.90 : 0.65}"
+        stroke-dasharray="\${r.focus ? '' : '3 5'}" />
+    \`).join('');
+
+    return \`
+      <div class="gk-ms-fl-stage gk-ms-fl-arc">
+        <div class="gk-ms-fl-arc-canvas">
+          <svg viewBox="0 0 560 252" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;">
+            <path d="M \${cx - radius} \${cy} A \${radius} \${radius} 0 0 1 \${cx + radius} \${cy}" fill="none" stroke="\${activeItem.c1}" stroke-opacity="0.48" stroke-width="1.4" />
+            <path d="M \${cx - 104} \${cy} A 104 104 0 0 1 \${cx + 104} \${cy}" fill="none" stroke="\${isDark ? 'rgba(103,232,249,0.26)' : 'rgba(124,58,237,0.24)'}" stroke-dasharray="3 5" stroke-width="1" />
+            \${raysSvg}
+          </svg>
+          <div style="position:absolute;left:50%;top:66%;transform:translate(-50%,-50%);display:flex;flex-direction:column;align-items:center;gap:4px;z-index:4;">
+            \${buildBrandLogoHtml(activeItem, 74)}
+            <div style="font-size:12px;font-weight:800;color:\${activeItem.c1};text-shadow:0 1px 4px rgba(2,6,23,0.96),0 0 12px \${activeItem.c1};white-space:nowrap;">\${escapeMsHtml(activeItem.baseName)}</div>
+            \${buildFramelessEffortDotsHtml(activeItem, zh, true)}
+            \${buildFramelessQuotaFilamentHtml(zh)}
+          </div>
+          \${nodesHtml}
+        </div>
+        \${buildFramelessCornerLinksHtml(zh, hasLeaving)}
+        \${buildApiKeyNoticeBanner(catalog, zh, isDark)}
+      </div>
+    \`;
+  }
+
+  /* 无容器方案 2：✶ 星座跃迁光树（constellation-tree） */
+  function buildMsConstellationTreeHtml(catalog, activeItem, zh, isDark) {
+    const list = getFramelessCatalogModels(catalog);
+    const hasLeaving = catalog.some((m) => m.leaving);
+    const orch = list.find((m) => m.isOrchestrator) || list[0];
+    const leftGroup = list.filter((m) => m !== orch && (m.group === 'Gemini 元素系' || m.group === '即将退场'));
+    const rightGroup = list.filter((m) => m !== orch && m.group !== 'Gemini 元素系' && m.group !== '即将退场');
+
+    const positioned = [];
+    if (orch) positioned.push({ item: orch, x: 50, y: 12 });
+    leftGroup.forEach((m, i) => {
+      const y = 34 + i * (leftGroup.length > 3 ? 17 : 23);
+      const x = Math.max(17, 29 - i * 4);
+      positioned.push({ item: m, x, y });
+    });
+    rightGroup.forEach((m, i) => {
+      const y = 36 + i * (rightGroup.length > 2 ? 20 : 27);
+      const x = Math.min(83, 71 + i * 4);
+      positioned.push({ item: m, x, y });
+    });
+
+    const lines = [];
+    const rootPt = positioned[0];
+    if (rootPt) {
+      const leftNodes = positioned.filter((p) => p !== rootPt && p.x < 50);
+      const rightNodes = positioned.filter((p) => p !== rootPt && p.x >= 50);
+      [leftNodes, rightNodes].forEach((branch) => {
+        let prev = rootPt;
+        branch.forEach((pt) => {
+          lines.push({ x1: prev.x, y1: prev.y, x2: pt.x, y2: pt.y, active: activeItem.key === pt.item.key || activeItem.key === prev.item.key, col: pt.item.c1 });
+          prev = pt;
+        });
+      });
+    }
+
+    const svgLines = lines.map((l) => \`
+      <line x1="\${l.x1}%" y1="\${l.y1}%" x2="\${l.x2}%" y2="\${l.y2}%"
+        stroke="\${l.active ? l.col : (isDark ? 'rgba(148,163,184,0.34)' : 'rgba(99,102,241,0.28)')}"
+        stroke-width="\${l.active ? 1.8 : 1.1}"
+        stroke-dasharray="\${l.active ? '' : '4 4'}" />
+    \`).join('');
+
+    const nodesHtml = positioned.map(({ item: m, x, y }) => {
+      const focus = activeItem.key === m.key;
+      const starSz = focus ? 13 : 9;
+      const label = m.isOrchestrator ? (zh ? '总管编排喵' : 'Orchestrator') : m.baseName;
+      return \`
+        <button type="button" class="gk-ms-fl-tree-node\${focus ? ' is-focus' : ''}\${m.selected ? ' is-selected' : ''}" data-ms-key="\${escapeMsHtml(m.key)}" style="left:\${x}%;top:\${y}%;--c1:\${m.c1};">
+          <span style="display:inline-flex;align-items:center;justify-content:center;width:\${starSz}px;height:\${starSz}px;border-radius:999px;background:radial-gradient(circle,#fff 0%,\${m.c1} 68%);box-shadow:0 0 \${focus ? 18 : 10}px \${m.c1};flex-shrink:0;"></span>
+          <span>\${escapeMsHtml(label)}\${m.selected ? ' ✓' : ''}</span>
+        </button>
+      \`;
+    }).join('');
+
+    return \`
+      <div class="gk-ms-fl-stage gk-ms-fl-tree">
+        <div class="gk-ms-fl-tree-canvas">
+          <svg viewBox="0 0 530 266" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;">
+            \${svgLines}
+          </svg>
+          \${nodesHtml}
+          <div style="position:absolute;left:50%;top:59%;transform:translate(-50%,-50%);display:flex;flex-direction:column;align-items:center;gap:5px;z-index:3;">
+            \${buildBrandLogoHtml(activeItem, 76)}
+            <div style="font-size:11.5px;font-weight:800;color:\${activeItem.c1};text-shadow:0 1px 4px rgba(2,6,23,0.96),0 0 10px \${activeItem.c1};white-space:nowrap;">\${escapeMsHtml(activeItem.short)}</div>
+            \${buildFramelessEffortDotsHtml(activeItem, zh, true)}
+            \${buildFramelessQuotaFilamentHtml(zh)}
+          </div>
+        </div>
+        \${buildFramelessCornerLinksHtml(zh, hasLeaving)}
+        \${buildApiKeyNoticeBanner(catalog, zh, isDark)}
+      </div>
+    \`;
+  }
+
+  /* 无容器方案 3：〰 悬浮光丝阶梯（floating-silk） */
+  function buildMsFloatingSilkHtml(catalog, activeItem, zh, isDark) {
+    const list = getFramelessCatalogModels(catalog);
+    const hasLeaving = catalog.some((m) => m.leaving);
+
+    const rowsHtml = list.map((m) => {
+      const focus = activeItem.key === m.key;
+      const label = m.isOrchestrator ? (zh ? '总管编排喵' : 'Orchestrator') : m.baseName;
+      return \`
+        <div class="gk-ms-fl-silk-row\${focus ? ' is-focus' : ''}\${m.selected ? ' is-selected' : ''}" data-ms-key="\${escapeMsHtml(m.key)}" style="--c1:\${m.c1};--c2:\${m.c2};">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <span style="width:34px;font-size:11px;font-weight:900;color:\${m.c1};flex-shrink:0;">\${m.isOrchestrator ? 'AUTO' : escapeMsHtml(m.symbol)}</span>
+            <span style="flex:1;min-width:0;font-size:12.5px;font-weight:700;white-space:nowrap;">\${escapeMsHtml(label)}\${m.selected ? ' ✓' : ''}</span>
+            \${!focus ? \`<span style="font-size:10px;opacity:0.54;flex-shrink:0;white-space:nowrap;">\${m.locked ? (m.isOrchestrator ? '自动' : '固定') : formatEffortLabel(m.effort, zh)}</span>\` : ''}
+          </div>
+          \${focus ? \`<div style="margin-top:4px;padding-left:44px;">\${buildFramelessEffortDotsHtml(m, zh, true)}</div>\` : ''}
+        </div>
+      \`;
+    }).join('');
+
+    return \`
+      <div class="gk-ms-fl-stage gk-ms-fl-silk">
+        <div class="gk-ms-fl-silk-stage">
+          <div style="display:flex;flex-direction:column;align-items:center;gap:6px;">
+            \${buildBrandLogoHtml(activeItem, 88)}
+            <div style="font-size:11.5px;font-weight:800;color:\${activeItem.c1};text-align:center;text-shadow:0 1px 4px rgba(2,6,23,0.96),0 0 10px \${activeItem.c1};white-space:nowrap;">\${escapeMsHtml(activeItem.short)}</div>
+            \${buildFramelessQuotaFilamentHtml(zh)}
+          </div>
+          <div style="display:flex;flex-direction:column;gap:2px;min-width:0;">
+            \${rowsHtml}
+          </div>
+        </div>
+        \${buildFramelessCornerLinksHtml(zh, hasLeaving)}
+        \${buildApiKeyNoticeBanner(catalog, zh, isDark)}
+      </div>
+    \`;
+  }
+
+  /* 无容器方案 4：◎ 环轨星穹舞台（orbital-halo · 强 3D -14° 倾斜土星双环 + 前后穿插景深公转） */
+  function buildMsOrbitalHaloHtml(catalog, activeItem, zh, isDark) {
+    const list = getFramelessCatalogModels(catalog);
+    const hasLeaving = catalog.some((m) => m.leaving);
+    const count = Math.max(1, list.length);
+    const activeIdx = Math.max(0, list.findIndex((m) => m.key === activeItem.key));
+    const focusM = list[activeIdx] || activeItem;
+
+    const cx = 280;
+    const cy = 116;
+    const rxOuter = 224;
+    const ryOuter = 52;
+    const tiltRad = (-14 * Math.PI) / 180;
+    const cosT = Math.cos(tiltRad);
+    const sinT = Math.sin(tiltRad);
+
+    const satsHtml = list.map((m, idx) => {
+      const rel = idx - activeIdx;
+      const angle = (Math.PI / 2) + rel * ((2 * Math.PI) / count); // 焦点位于正前方 +90°
+      const lx = Math.cos(angle) * rxOuter;
+      const ly = Math.sin(angle) * ryOuter;
+      const wx = cx + lx * cosT - ly * sinT;
+      const wy = cy + lx * sinT + ly * cosT;
+      const depth = Math.sin(angle); // -1 最远后景，+1 最近前景
+      const scale = 0.78 + (depth + 1) * 0.22;
+      const op = 0.56 + (depth + 1) * 0.22;
+      const zIdx = depth >= 0 ? 9 : 3;
+      const focus = m.key === focusM.key;
+      const lbl = m.isOrchestrator ? (zh ? '总管编排' : 'AUTO') : m.short;
+      return \`
+        <button type="button" class="gk-ms-fl-sat\${focus ? ' is-focus' : ''}\${m.selected ? ' is-selected' : ''}" data-ms-key="\${escapeMsHtml(m.key)}" data-ms-orbital-idx="\${idx}" style="left:\${((wx / 560) * 100).toFixed(1)}%;top:\${((wy / 258) * 100).toFixed(1)}%;transform:translate(-50%,-50%) scale(\${scale.toFixed(2)});opacity:\${op.toFixed(2)};z-index:\${focus ? 10 : zIdx};--c1:\${m.c1};">
+          <span class="gk-ms-fl-orb" style="width:\${focus ? 22 : 17}px;height:\${focus ? 22 : 17}px;font-size:\${focus ? 9 : 7.5}px;--c1:\${m.c1};--c2:\${m.c2};">\${m.isOrchestrator ? '✦' : escapeMsHtml(m.symbol)}</span>
+          <span>\${escapeMsHtml(lbl)}\${m.selected ? ' ✓' : ''}</span>
+        </button>
+      \`;
+    }).join('');
+
+    return \`
+      <div class="gk-ms-fl-stage gk-ms-fl-orbital">
+        <div class="gk-ms-fl-orbital-canvas" data-ms-orbital-wheel="1">
+          <!-- 底层：穿过星钻背后的远景后半环 -->
+          <svg viewBox="0 0 560 258" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:2;">
+            <g transform="translate(\${cx},\${cy}) rotate(-14)">
+              <path d="M -\${rxOuter} 0 A \${rxOuter} \${ryOuter} 0 0 1 \${rxOuter} 0" fill="none" stroke="\${focusM.c1}" stroke-opacity="0.28" stroke-width="1.2" />
+              <path d="M -184 0 A 184 38 0 0 1 184 0" fill="none" stroke="\${isDark ? 'rgba(56,189,248,0.22)' : 'rgba(124,58,237,0.20)'}" stroke-width="1" stroke-dasharray="4 4" />
+            </g>
+          </svg>
+          <!-- 中层：居中悬浮品牌星钻 Logo -->
+          <div style="position:absolute;left:50%;top:\${cy}px;transform:translate(-50%,-50%);z-index:5;pointer-events:none;">
+            \${buildBrandLogoHtml(focusM, 86)}
+          </div>
+          <!-- 前景：从星钻身前掠过的近景前半环 -->
+          <svg viewBox="0 0 560 258" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:7;">
+            <g transform="translate(\${cx},\${cy}) rotate(-14)">
+              <path d="M -\${rxOuter} 0 A \${rxOuter} \${ryOuter} 0 0 0 \${rxOuter} 0" fill="none" stroke="\${focusM.c1}" stroke-opacity="0.76" stroke-width="1.5" />
+              <path d="M -184 0 A 184 38 0 0 0 184 0" fill="none" stroke="\${focusM.c2}" stroke-opacity="0.46" stroke-width="1" stroke-dasharray="4 4" />
+            </g>
+          </svg>
+          \${satsHtml}
+          <!-- 土星环正下方焦点控制栏 -->
+          <div style="position:absolute;left:50%;bottom:4px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:4px;z-index:11;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <button type="button" class="gk-ms-fl-step-btn" data-ms-orbital-step="-1" title="逆时针旋转星环">‹</button>
+              <span style="font-size:12px;font-weight:800;color:\${focusM.c1};text-shadow:0 1px 4px rgba(2,6,23,0.96),0 0 12px \${focusM.c1};white-space:nowrap;">\${escapeMsHtml(focusM.baseName)}</span>
+              <button type="button" class="gk-ms-fl-step-btn" data-ms-orbital-step="1" title="顺时针旋转星环">›</button>
+              \${buildFramelessQuotaFilamentHtml(zh)}
+            </div>
+            \${buildFramelessEffortDotsHtml(focusM, zh, true)}
+          </div>
+        </div>
+        \${buildFramelessCornerLinksHtml(zh, hasLeaving)}
+        \${buildApiKeyNoticeBanner(catalog, zh, isDark)}
+      </div>
+    \`;
+  }
+
+  /* 无容器方案 5：≈ 横向极光光羽带（aurora-stream） */
+  function buildMsAuroraStreamHtml(catalog, activeItem, zh, isDark) {
+    const list = getFramelessCatalogModels(catalog);
+    const hasLeaving = catalog.some((m) => m.leaving);
+    const chipsHtml = list.map((m) => {
+      const focus = activeItem.key === m.key;
+      return \`
+        <button type="button" class="gk-ms-fl-aurora-chip\${focus ? ' is-focus' : ''}\${m.selected ? ' is-selected' : ''}" data-ms-key="\${escapeMsHtml(m.key)}" style="--c1:\${m.c1};">
+          <span style="color:\${m.c1};font-weight:900;">\${m.isOrchestrator ? 'AUTO' : escapeMsHtml(m.symbol)}</span>
+          <span>\${escapeMsHtml(m.short)}\${m.selected ? ' ✓' : ''}</span>
+        </button>
+      \`;
+    }).join('');
+
+    return \`
+      <div class="gk-ms-fl-stage gk-ms-fl-aurora" style="--c1:\${activeItem.c1};">
+        <div class="gk-ms-fl-aurora-canvas">
+          <div class="gk-ms-fl-aurora-bloom">
+            \${buildBrandLogoHtml(activeItem, 60)}
+            <div style="display:flex;flex-direction:column;gap:4px;">
+              <div style="display:flex;align-items:center;gap:10px;">
+                <span style="font-size:13px;font-weight:800;color:\${activeItem.c1};text-shadow:0 1px 4px rgba(2,6,23,0.96),0 0 12px \${activeItem.c1};white-space:nowrap;">\${escapeMsHtml(activeItem.baseName)}</span>
+                \${buildFramelessQuotaFilamentHtml(zh)}
+              </div>
+              \${buildFramelessEffortDotsHtml(activeItem, zh, true)}
+            </div>
+          </div>
+          <div class="gk-ms-fl-aurora-wave">
+            \${chipsHtml}
+          </div>
+        </div>
+        \${buildFramelessCornerLinksHtml(zh, hasLeaving)}
+        \${buildApiKeyNoticeBanner(catalog, zh, isDark)}
       </div>
     \`;
   }
@@ -4918,7 +6168,9 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     const scheme = resolveColorScheme();
     const isDark = scheme !== 'light';
     const zh = isZhUi();
+    const isFrameless = FRAMELESS_MS_RENDERERS.has(renderer);
     setAttrIfChanged(pop, 'data-gk-ms-renderer', renderer);
+    setAttrIfChanged(pop, 'data-gk-ms-frameless', isFrameless ? '1' : '0');
     setAttrIfChanged(pop, 'data-gk-mr-scheme', scheme);
 
     const catalog = getModelCatalog();
@@ -4930,6 +6182,11 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     if (renderer === 'element-matrix') html = buildMsElementMatrixHtml(catalog, activeItem, zh, isDark);
     else if (renderer === 'galaxy-map') html = buildMsGalaxyMapHtml(catalog, activeItem, zh, isDark);
     else if (renderer === 'prism-fan') html = buildMsPrismFanHtml(catalog, activeItem, zh);
+    else if (renderer === 'celestial-arc') html = buildMsCelestialArcHtml(catalog, activeItem, zh, isDark);
+    else if (renderer === 'constellation-tree') html = buildMsConstellationTreeHtml(catalog, activeItem, zh, isDark);
+    else if (renderer === 'floating-silk') html = buildMsFloatingSilkHtml(catalog, activeItem, zh, isDark);
+    else if (renderer === 'orbital-halo') html = buildMsOrbitalHaloHtml(catalog, activeItem, zh, isDark);
+    else if (renderer === 'aurora-stream') html = buildMsAuroraStreamHtml(catalog, activeItem, zh, isDark);
     else html = buildMsCharacterRosterHtml(catalog, activeItem, zh, isDark);
 
     const prevScrollTop = pop.querySelector?.('.gk-ms-roster-list')?.scrollTop || 0;
@@ -4972,10 +6229,20 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
       }
     }
 
+    let dockRect = null;
+    const dockEl = document.getElementById('gemineko-cdp-composer-dock');
+    if (dockEl && typeof dockEl.getBoundingClientRect === 'function') {
+      const dr = dockEl.getBoundingClientRect();
+      if (dr && (dr.right - dr.left) > 20 && (dr.bottom - dr.top) > 16) {
+        dockRect = dr;
+      }
+    }
+
     const layout = computeModelSelectorLayout({
       compRect,
       convRect,
       triggerRect,
+      dockRect,
       sliderRect,
       sliderDock,
       popW,
@@ -5014,17 +6281,38 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
         if (isAborted()) return;
         if (menus && menus.length > 0) {
           const mainMenu = menus[0];
+          const menuText = extractSpacedText(mainMenu.el || mainMenu.rows?.[0]?.parentElement);
+          cachedApiKeyMode = Boolean(
+            mainMenu.el?.querySelector?.('[data-testid="model-selector-api-key-note"], [data-testid="model-selector-manage-api-key"]') ||
+            /using your gemini api key|manage api key/i.test(menuText)
+          );
+          lastHarvestAt = Date.now();
           const list = [];
           let orchRow = null;
           for (const row of mainMenu.rows) {
+            const tid = String(row.getAttribute?.('data-testid') || '');
+            if (
+              tid === 'model-selector-api-key-note' ||
+              tid === 'model-selector-manage-api-key' ||
+              tid === 'model-selector-upgrade-for-access' ||
+              tid === 'model-selector-plan-footer' ||
+              tid === 'model-selector-view-usage' ||
+              tid === 'model-quota-panel'
+            ) continue;
             const txt = extractSpacedText(row);
             const dataModelBase = extractNativeRowBaseName(row);
             if (!txt && !dataModelBase) continue;
-            if (/view usage|查看配额与用量|查看猫粮用量/i.test(txt)) continue;
-            const fam = classifyModelFamily(dataModelBase || txt);
+            if (/view usage|查看配额与用量|查看猫粮用量|using your .*api key|manage api key|upgrade for access|view plans/i.test(txt)) continue;
+            const isOrchTestId = tid === 'model-selector-orchestrator';
+            const fam = isOrchTestId ? 'orchestrator' : classifyModelFamily(dataModelBase || txt);
             if (!fam) continue;
             const parsed = parseModelTriggerInfo(txt || dataModelBase);
-            if (parsed.isOrchestrator) orchRow = row;
+            const isOrchRow = isOrchTestId || parsed.isOrchestrator;
+            if (isOrchRow) orchRow = row;
+            const orchPlannerText = isOrchRow
+              ? String(row.querySelector?.('[data-testid="model-selector-orchestrator-model"]')?.textContent || '').replace(/\\s+/g, ' ').trim()
+              : '';
+            const planLocked = tid === 'model-selector-plan-locked-item';
             let tag = '';
             if (/leaving soon|即将退场|即将下线/i.test(txt)) tag = 'leaving';
             else if (/\\bnew\\b|上新/i.test(txt)) tag = 'new';
@@ -5039,12 +6327,14 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
             const isFixedModel = /\\b(?:gpt-oss|o1-mini|o3-mini)\\b/i.test(txt) || /\\((?:minimal|low|medium|high|max)\\)/i.test(txt);
             const hasSubIndicator = Boolean(row.getAttribute('aria-haspopup') === 'menu' || row.querySelector('svg[class*="chevron" i], path[d*="m9 18 6-6-6-6"], path[d*="M9 6l6 6-6 6"]'));
             list.push({
-              baseName: parsed.isOrchestrator ? (isNekoZh() ? '总管编排喵' : 'Orchestrator') : (dataModelBase || parsed.modelBaseName || txt),
+              baseName: isOrchRow ? (isNekoZh() ? '总管编排喵' : 'Orchestrator') : (dataModelBase || parsed.modelBaseName || txt),
               rawName: dataModelBase || txt,
               family: fam,
               effort: parsed.effort || 'medium',
               tag,
-              locked: isFixedModel || (!parsed.isOrchestrator && parsed.locked && !hasSubIndicator),
+              planLocked,
+              orchPlannerText,
+              locked: planLocked || isFixedModel || (!isOrchRow && parsed.locked && !hasSubIndicator),
               selected,
             });
           }
@@ -5078,8 +6368,9 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
             } catch {}
           }
           if (isAborted()) return;
-          if (list.length >= 2) {
+          if (list.length >= 1) {
             cachedNativeModels = list;
+            if (msFanIndex >= list.length) msFanIndex = Math.max(0, list.length - 1);
             if (modelPopOpen && !isAborted()) {
               renderModelSelectorContent();
               positionModelSelectorPopover();
@@ -5106,7 +6397,8 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     // - 开启常驻：档位器保持常驻；
     // - 未开常驻：仅切模型时等待用户一小会儿（移入可暂停，选完/超时均自动隐去）；若已顺手点选档位则短留反馈后隐去。
     const keepSliderAfterModel = sliderPopOpen && resolveStyle() !== 'native';
-    closeModelSelectorPopover({ keepSlider: keepSliderAfterModel });
+    modelCloseAfterPickUntil = Date.now() + 560;
+    closeModelSelectorPopover({ keepSlider: keepSliderAfterModel, cooldown: true });
     if (keepSliderAfterModel && !resolveAlwaysOn()) {
       sliderPinned = false;
       sliderAutoOpenedByModelPop = false;
@@ -5202,12 +6494,11 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
           if (isAborted()) return;
           const remaining = findOpenMenus();
           if (remaining.length === 0) return;
-          const autoSub = remaining.find((m) => m.el !== mainMenu.el && m.rows.some((r) => Boolean(classifyEffortLevel(extractSpacedText(r), true) || classifyEffortLevel(extractSpacedText(r), false))));
+          const autoSub = remaining.find((m) => m.el !== mainMenu.el && m.rows.some((r) => Boolean(extractNativeRowEffort(r, true) || extractNativeRowEffort(r, false))));
           if (autoSub) {
             const wantEff = item.effort || 'medium';
             const hitRow = autoSub.rows.find((r) => {
-              const t = extractSpacedText(r);
-              return (classifyEffortLevel(t, true) || classifyEffortLevel(t, false)) === wantEff;
+              return (extractNativeRowEffort(r, true) || extractNativeRowEffort(r, false)) === wantEff;
             }) || autoSub.rows.find((r) => r.getAttribute('aria-checked') === 'true' || r.hasAttribute?.('data-checked')) || autoSub.rows[0];
             if (hitRow) activateNativeMenuRow(hitRow);
           }
@@ -5218,14 +6509,13 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
         const subMenu = await openNativeSubMenuForRow(
           mainMenu,
           targetRow,
-          (m) => m.rows.some((r) => Boolean(classifyEffortLevel(extractSpacedText(r), true) || classifyEffortLevel(extractSpacedText(r), false))),
+          (m) => m.rows.some((r) => Boolean(extractNativeRowEffort(r, true) || extractNativeRowEffort(r, false))),
           isAborted,
         );
         if (isAborted()) return;
         if (subMenu) {
           const hitRow = subMenu.rows.find((r) => {
-            const t = extractSpacedText(r);
-            return (classifyEffortLevel(t, true) || classifyEffortLevel(t, false)) === desiredEffort;
+            return (extractNativeRowEffort(r, true) || extractNativeRowEffort(r, false)) === desiredEffort;
           }) || subMenu.rows[0];
           if (hitRow) activateNativeMenuRow(hitRow);
         } else {
@@ -5280,9 +6570,69 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
           return m.length > 0 ? m : null;
         }, 360, 20, isAborted);
         if (isAborted()) return;
-        const usageRow = menus?.[0]?.rows?.find((r) => /view usage|查看配额与用量|查看猫粮用量|用量统计/i.test(String(r.textContent || '')));
+        const usageRow = menus?.[0]?.rows?.find((r) =>
+          r.getAttribute?.('data-testid') === 'model-selector-view-usage' ||
+          /view usage|查看配额与用量|查看猫粮用量|用量统计/i.test(String(r.textContent || ''))
+        );
+        const fallbackManageRow = !usageRow && cachedApiKeyMode
+          ? menus?.[0]?.rows?.find((r) =>
+              r.getAttribute?.('data-testid') === 'model-selector-manage-api-key' ||
+              /manage api key/i.test(String(r.textContent || ''))
+            )
+          : null;
         if (usageRow) {
           activateNativeMenuRow(usageRow);
+          activated = true;
+        } else if (fallbackManageRow) {
+          activateNativeMenuRow(fallbackManageRow);
+          activated = true;
+        }
+      } catch {} finally {
+        if (isAborted()) return;
+        if (!activated && findOpenMenus().length > 0) {
+          try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })); } catch {}
+        }
+        await sleepMs(100);
+        if (isAborted()) return;
+        if (silentSwitchFuse) { clearTimeout(silentSwitchFuse); silentSwitchFuse = null; }
+        if (root) root.removeAttribute('data-gk-mr-silent-switch');
+        switchingEffort = false;
+      }
+    }, 2200);
+  }
+
+  function openNativeManageApiKey() {
+    if (stopped) return Promise.resolve();
+    const triggerCheck = document.querySelector('[data-testid="model-selector-trigger"]');
+    if (!triggerCheck) return Promise.resolve();
+    closeModelSelectorPopover();
+    return enqueueNativeMenuOp('manage-api-key', async (isAborted) => {
+      if (isAborted()) return;
+      const trigger = document.querySelector('[data-testid="model-selector-trigger"]');
+      if (!trigger) return;
+      switchingEffort = true;
+      const root = document.documentElement;
+      if (root) root.setAttribute('data-gk-mr-silent-switch', '1');
+      if (silentSwitchFuse) clearTimeout(silentSwitchFuse);
+      silentSwitchFuse = setTimeout(() => {
+        if (root) root.removeAttribute('data-gk-mr-silent-switch');
+        switchingEffort = false;
+      }, 1500);
+      let activated = false;
+      try {
+        clickNativeTriggerSilently(trigger);
+        const menus = await waitForMatch(() => {
+          if (isAborted()) return null;
+          const m = findOpenModelMenus();
+          return m.length > 0 ? m : null;
+        }, 360, 20, isAborted);
+        if (isAborted()) return;
+        const menuEl = menus?.[0]?.el;
+        const keyBtn =
+          menuEl?.querySelector?.('[data-testid="model-selector-manage-api-key"]') ||
+          menus?.[0]?.rows?.find((r) => /manage api key/i.test(String(r.textContent || '')));
+        if (keyBtn) {
+          activateNativeMenuRow(keyBtn);
           activated = true;
         }
       } catch {} finally {
@@ -5317,8 +6667,14 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     pop.setAttribute('data-gk-mr-injected', '1');
     pop.setAttribute('data-gk-ms-inst', INSTANCE_ID);
 
+    pop.addEventListener('mouseenter', () => {
+      if (Date.now() < modelCloseAfterPickUntil) return;
+      cancelModelHoverClose();
+    });
+
     pop.addEventListener('mouseover', (ev) => {
       if (stopped) return;
+      cancelModelHoverClose();
       const node = ev.target?.closest?.('[data-ms-key]');
       if (!node) return;
       const key = node.getAttribute('data-ms-key') || '';
@@ -5333,7 +6689,7 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
             if (!patchMsCharacterRosterPreview(pop, found)) {
               renderModelSelectorContent();
             }
-          } else if (renderer === 'galaxy-map') {
+          } else if (renderer === 'galaxy-map' || FRAMELESS_MS_RENDERERS.has(renderer)) {
             renderModelSelectorContent();
           }
         }
@@ -5352,29 +6708,45 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
           if (!patchMsCharacterRosterPreview(pop, selectedItem)) {
             renderModelSelectorContent();
           }
-        } else if (modelPopOpen && renderer === 'galaxy-map') {
+        } else if (modelPopOpen && (renderer === 'galaxy-map' || FRAMELESS_MS_RENDERERS.has(renderer))) {
           renderModelSelectorContent();
         }
       }
+      if (!modelPopPinned) scheduleModelHoverClose(420);
     });
 
     pop.addEventListener('wheel', (ev) => {
       if (stopped) return;
-      if (resolveModelSelectorRenderer() !== 'prism-fan') return;
-      if (!ev.target?.closest?.('[data-ms-fan-wheel]')) return;
-      ev.preventDefault();
-      ev.stopPropagation();
-      const catalog = getModelCatalog();
-      const fanList = catalog.filter((m) => !m.leaving);
-      const list = fanList.length >= 3 ? fanList : catalog;
-      const dir = ev.deltaY > 0 ? 1 : -1;
-      msFanIndex = Math.max(0, Math.min(list.length - 1, msFanIndex + dir));
-      const focusItem = list[msFanIndex];
-      if (focusItem) {
-        hoveredModelKey = focusItem.key;
-        setResonanceModel(focusItem);
+      const renderer = resolveModelSelectorRenderer();
+      if (renderer === 'prism-fan' && ev.target?.closest?.('[data-ms-fan-wheel]')) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const catalog = getModelCatalog();
+        const fanList = catalog.filter((m) => !m.leaving);
+        const list = fanList.length >= 3 ? fanList : catalog;
+        const dir = ev.deltaY > 0 ? 1 : -1;
+        msFanIndex = Math.max(0, Math.min(list.length - 1, msFanIndex + dir));
+        const focusItem = list[msFanIndex];
+        if (focusItem) {
+          hoveredModelKey = focusItem.key;
+          setResonanceModel(focusItem);
+        }
+        renderModelSelectorContent();
+      } else if (renderer === 'orbital-halo' && ev.target?.closest?.('[data-ms-orbital-wheel]')) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const list = getFramelessCatalogModels(getModelCatalog());
+        if (list.length > 0) {
+          const dir = ev.deltaY > 0 ? 1 : -1;
+          msOrbitalIndex = (msOrbitalIndex + dir + list.length) % list.length;
+          const focusItem = list[msOrbitalIndex];
+          if (focusItem) {
+            hoveredModelKey = focusItem.key;
+            setResonanceModel(focusItem);
+          }
+          renderModelSelectorContent();
+        }
       }
-      renderModelSelectorContent();
     }, { passive: false });
 
     pop.addEventListener('click', (ev) => {
@@ -5384,6 +6756,13 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
         ev.preventDefault();
         ev.stopPropagation();
         openNativeMenuFallback();
+        return;
+      }
+      const apiKeyBtn = ev.target?.closest?.('[data-ms-manage-api-key]');
+      if (apiKeyBtn) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        void openNativeManageApiKey();
         return;
       }
       const usageBtn = ev.target?.closest?.('[data-ms-open-usage]');
@@ -5408,6 +6787,23 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
         msShowLeaving = !msShowLeaving;
         renderModelSelectorContent();
         positionModelSelectorPopover();
+        return;
+      }
+      const orbitalStep = ev.target?.closest?.('[data-ms-orbital-step]');
+      if (orbitalStep) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const list = getFramelessCatalogModels(getModelCatalog());
+        if (list.length > 0) {
+          const delta = Number(orbitalStep.getAttribute('data-ms-orbital-step') || 0);
+          msOrbitalIndex = (msOrbitalIndex + delta + list.length) % list.length;
+          const focusItem = list[msOrbitalIndex];
+          if (focusItem) {
+            hoveredModelKey = focusItem.key;
+            setResonanceModel(focusItem);
+          }
+          renderModelSelectorContent();
+        }
         return;
       }
       const fanStep = ev.target?.closest?.('[data-ms-fan-step]');
@@ -5475,11 +6871,31 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     return pop;
   }
 
-  function openModelSelectorPopover() {
+  function cancelModelHoverClose() {
+    if (modelHoverCloseTimer) {
+      clearTimeout(modelHoverCloseTimer);
+      modelHoverCloseTimer = null;
+    }
+  }
+
+  function scheduleModelHoverClose(delayMs = 460) {
+    cancelModelHoverClose();
+    if (modelPopPinned || !modelPopOpen) return;
+    modelHoverCloseTimer = setTimeout(() => {
+      modelHoverCloseTimer = null;
+      if (!stopped && modelPopOpen && !modelPopPinned) {
+        closeModelSelectorPopover({ cooldown: false });
+      }
+    }, delayMs);
+  }
+
+  function openModelSelectorPopover(pinned = true) {
     const renderer = resolveModelSelectorRenderer();
     if (renderer === 'native' || renderer === 'custom-css') return;
     const pop = ensureModelSelectorPopover();
     if (!pop) return;
+    cancelModelHoverClose();
+    modelPopPinned = Boolean(pinned);
     // 若宿主已有残留原版菜单打开，立即静默关闭，绝不叠层重影
     if (findOpenMenus().length > 0) {
       try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })); } catch {}
@@ -5487,7 +6903,7 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     // 联动自动弹出推理档位器（如北斗星穹），并先刷新其停靠矩形，确保模型选择器零遮挡避让
     if (resolveStyle() !== 'native') {
       if (!sliderPopOpen) {
-        openSliderPopover(true);
+        openSliderPopover(pinned);
         sliderAutoOpenedByModelPop = true;
       } else {
         sliderAutoOpenedByModelPop = false;
@@ -5502,8 +6918,12 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     const catalog = getModelCatalog();
     const fanList = catalog.filter((m) => !m.leaving);
     const selFanIdx = fanList.findIndex((m) => m.selected);
-    if (selFanIdx >= 0) msFanIndex = selFanIdx;
+    if (selFanIdx >= 0) {
+      msFanIndex = selFanIdx;
+      msOrbitalIndex = selFanIdx;
+    }
     modelPopOpen = true;
+    pop.setAttribute('data-gk-ms-pinned', modelPopPinned ? '1' : '0');
     renderModelSelectorContent();
     pop.classList.add('is-open');
     positionModelSelectorPopover();
@@ -5515,22 +6935,30 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
         }
       });
     }
-    if (cachedNativeModels.length < 2) {
+    if (cachedNativeModels.length < 1 || Date.now() - lastHarvestAt > 15_000) {
       void harvestNativeModelCatalog();
     }
   }
 
   function closeModelSelectorPopover(options) {
+    cancelModelHoverClose();
     const keepSlider = Boolean(options && options.keepSlider);
+    if (options?.cooldown !== false) {
+      modelCloseAfterPickUntil = Math.max(modelCloseAfterPickUntil, Date.now() + 420);
+    }
     const shouldCloseAutoSlider = sliderAutoOpenedByModelPop && !keepSlider && !resolveAlwaysOn();
     sliderAutoOpenedByModelPop = false;
     modelPopOpen = false;
+    modelPopPinned = false;
     hoveredModelKey = '';
     setResonanceModel(null);
     const root = document.documentElement;
     if (root) root.removeAttribute('data-gk-ms-open');
     const pop = document.getElementById(MODEL_POP_ID);
-    if (pop) pop.classList.remove('is-open');
+    if (pop) {
+      pop.classList.remove('is-open');
+      pop.setAttribute('data-gk-ms-pinned', '0');
+    }
     if (shouldCloseAutoSlider && sliderPopOpen) {
       closeSliderPopover();
     }
@@ -5549,6 +6977,22 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
   }
 
+  function onModelTriggerMouseEnter() {
+    if (stopped || switchingEffort || harvestingModels) return;
+    const renderer = resolveModelSelectorRenderer();
+    if (renderer === 'native' || renderer === 'custom-css') return;
+    if (Date.now() < modelCloseAfterPickUntil) return;
+    cancelModelHoverClose();
+    if (!modelPopOpen) {
+      openModelSelectorPopover(false);
+    }
+  }
+
+  function onModelTriggerMouseLeave() {
+    if (stopped) return;
+    if (!modelPopPinned) scheduleModelHoverClose(520);
+  }
+
   function onModelTriggerCaptureClick(ev) {
     if (stopped) return;
     const curTrig = ev?.currentTarget;
@@ -5558,10 +7002,17 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     ev.preventDefault();
     ev.stopPropagation();
     if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
-    if (modelPopOpen) {
-      closeModelSelectorPopover();
+    // 鼠标放上去自动展开（未锁定）→ 点一下锁定打开绝不反关；再点一下才关闭
+    if (!modelPopOpen) {
+      openModelSelectorPopover(true);
+    } else if (!modelPopPinned) {
+      modelPopPinned = true;
+      cancelModelHoverClose();
+      const pop = document.getElementById(MODEL_POP_ID);
+      if (pop) pop.setAttribute('data-gk-ms-pinned', '1');
+      if (sliderPopOpen && !sliderPinned) sliderPinned = true;
     } else {
-      openModelSelectorPopover();
+      closeModelSelectorPopover({ cooldown: true });
     }
   }
 
@@ -5582,11 +7033,28 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
       <div class="gk-rn-foot"></div>
     \`;
 
+    // 北斗星穹真 3D 观察者微视差（幅度极度克制：最大 ±8.5° / ±5.8°，只微调立体观测角度，不翻板不甩动）
+    const updateConst3dTarget = (stageEl, clientX, clientY) => {
+      if (!stageEl || stageEl.getAttribute('data-stage') !== 'constellation' || isConst3dReducedMotion()) return;
+      const r = stageEl.getBoundingClientRect();
+      if (!r || r.width < 10 || r.height < 10) return;
+      const nx = Math.max(-1, Math.min(1, ((clientX - r.left) / r.width) * 2 - 1));
+      const ny = Math.max(-1, Math.min(1, ((clientY - r.top) / r.height) * 2 - 1));
+      const3dCam.targetYaw = nx * 8.5;
+      const3dCam.targetPitch = -ny * 5.8;
+      const3dCam.hovering = true;
+      startConst3dLoop();
+    };
+    const releaseConst3d = () => {
+      const3dCam.hovering = false;
+    };
+
     pop.addEventListener('mouseenter', () => {
       if (Date.now() < sliderCloseAfterPickUntil) return;
       cancelHoverClose();
     });
     pop.addEventListener('mouseleave', () => {
+      releaseConst3d();
       if (hoveredEffort) {
         hoveredEffort = '';
         renderParadigmPopoverContent(false);
@@ -5628,12 +7096,15 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
       return '';
     };
 
-    // 指针移动即亮：靠近谁谁就亮，但此时不改真实档位
+    // 指针移动即亮：靠近谁谁就亮，但此时不改真实档位；北斗星穹同步驱动裸眼 3D 视差倾角
     pop.addEventListener('pointermove', (ev) => {
-      const activeInfo = resonanceModelInfo || lastTriggerInfo;
-      if (activeInfo.locked) return;
       const stageEl = ev.target?.closest?.('[data-stage]') || pop.querySelector('[data-stage]');
       if (!stageEl) return;
+      if (stageEl.getAttribute('data-stage') === 'constellation') {
+        updateConst3dTarget(stageEl, ev.clientX, ev.clientY);
+      }
+      const activeInfo = resonanceModelInfo || lastTriggerInfo;
+      if (activeInfo.locked) return;
       const nearest = calcEffortFromPointer(stageEl, ev.clientX, ev.clientY);
       if (nearest && nearest !== hoveredEffort) {
         hoveredEffort = nearest;
@@ -5747,6 +7218,8 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
           boundTriggerEl.removeEventListener('mousedown', onModelTriggerCapturePointerDown, true);
           boundTriggerEl.removeEventListener('click', onModelTriggerCaptureClick, true);
           boundTriggerEl.removeEventListener('click', onBoundTriggerClick);
+          boundTriggerEl.removeEventListener('mouseenter', onModelTriggerMouseEnter);
+          boundTriggerEl.removeEventListener('mouseleave', onModelTriggerMouseLeave);
         } catch {}
       }
       trigger.setAttribute('data-gk-mr-trigger-bound', '1');
@@ -5754,6 +7227,8 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
       trigger.addEventListener('mousedown', onModelTriggerCapturePointerDown, true);
       trigger.addEventListener('click', onModelTriggerCaptureClick, true);
       trigger.addEventListener('click', onBoundTriggerClick);
+      trigger.addEventListener('mouseenter', onModelTriggerMouseEnter);
+      trigger.addEventListener('mouseleave', onModelTriggerMouseLeave);
       boundTriggerEl = trigger;
     }
     const scheme = resolveColorScheme();
@@ -5841,8 +7316,8 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
     const quotaState = info.quotaState;
     const hasQuotaPct = info.quotaRemainingPct !== null;
     const fillWidth = hasQuotaPct
-      ? Math.max(4, Math.min(100, 100 - info.quotaRemainingPct))
-      : (quotaState === 'low' ? Math.max(info.ctxPct, 88) : info.ctxPct);
+      ? (info.quotaRemainingPct <= 0 ? 0 : Math.max(4, Math.min(100, info.quotaRemainingPct)))
+      : (quotaState === 'low' ? 12 : info.ctxPct);
     const neko = isNekoZh();
     let stateText = neko ? '猫粮充足 · 点击查详情' : '配额状态良好 · 点击查看详情';
     let stateClass = '';
@@ -5879,24 +7354,34 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
       stateEl.className = 'gk-mr-um-state' + (stateClass ? ' ' + stateClass : '');
     }
     if (fillEl) {
-      const w = fillWidth + '%';
-      if (fillEl.style.width !== w) fillEl.style.width = w;
+      const ratio = Math.max(0, Math.min(100, Number(fillWidth) || 0)) / 100;
+      const tf = 'scaleX(' + ratio.toFixed(4) + ')';
+      if (fillEl.style.transform !== tf) fillEl.style.transform = tf;
     }
   }
 
   function decorateMenuRow(item) {
     if (!item) return;
+    const tid = String(item.getAttribute?.('data-testid') || '');
+    if (
+      tid === 'model-selector-api-key-note' ||
+      tid === 'model-selector-manage-api-key' ||
+      tid === 'model-selector-upgrade-for-access' ||
+      tid === 'model-selector-plan-footer' ||
+      tid === 'model-quota-panel'
+    ) return;
     const fullText = String(item.textContent || '').replace(/\\s+/g, ' ').trim();
     if (!fullText) return;
 
-    if (/^(?:view usage|查看配额与用量|查看猫粮用量|用量统计|模型与配额)/i.test(fullText) || /\\bview usage\\b/i.test(fullText)) {
+    if (tid === 'model-selector-view-usage' || /^(?:view usage|查看配额与用量|查看猫粮用量|用量统计|模型与配额)/i.test(fullText) || /\\bview usage\\b/i.test(fullText)) {
       setAttrIfChanged(item, 'data-gk-mr-usage-row', '1');
       ensureUsageMeter(item);
       return;
     }
 
-    const family = classifyModelFamily(fullText);
-    const effort = classifyEffortLevel(fullText, false);
+    const rowLabel = extractNativeRowBaseName(item) || fullText;
+    const family = tid === 'model-selector-orchestrator' ? 'orchestrator' : classifyModelFamily(rowLabel);
+    const effort = extractNativeRowEffort(item, false);
     if (family || effort) {
       setAttrIfChanged(item, 'data-gk-mr-item', '1');
       setAttrIfChanged(item, 'data-gk-mr-family', family);
@@ -5936,7 +7421,11 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
 
     const trigger = document.querySelector('[data-testid="model-selector-trigger"]');
     if (trigger) {
-      const labelAttr = String(trigger.getAttribute?.('data-model-label') || '').trim();
+      const labelAttr = String(
+        trigger.getAttribute?.('data-model-label') ||
+        trigger.querySelector?.('[data-model-label]')?.getAttribute?.('data-model-label') ||
+        ''
+      ).trim();
       const tText = labelAttr || extractSpacedText(trigger) || String(trigger.textContent || '').replace(/\\s+/g, ' ').trim();
       const info = parseModelTriggerInfo(tText);
       lastTriggerInfo = info;
@@ -5983,34 +7472,40 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
       for (const box of popCandidates) {
         if (!box || box.nodeType !== 1) continue;
         if (box.id === SLIDER_POP_ID || box.id === MODEL_POP_ID || box.closest('#gemineko-cdp-composer-dock, #gemineko-home-right-workshop, #gemineko-meme-picker-pop, #' + SLIDER_POP_ID + ', #' + MODEL_POP_ID)) continue;
-        const rows = [...box.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], [data-radix-collection-item], button')];
-        if (rows.length < 2) continue;
+        const rows = [...box.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], [data-radix-collection-item], [data-testid="model-selector-item"], [data-testid="model-selector-orchestrator"], [data-testid="model-selector-effort-option"], [data-testid="model-selector-plan-locked-item"], button')];
+        if (rows.length < 1) continue;
         if (box.querySelector('[role="menu"], [role="listbox"]') && box.getAttribute('role') !== 'menu' && box.getAttribute('role') !== 'listbox') continue;
         let modelRowCount = 0;
         let effortRowCount = 0;
         let hasUsageRow = false;
+        let hasApiKeyFooter = false;
         for (const r of rows) {
+          const tid = String(r.getAttribute?.('data-testid') || '');
           const txt = String(r.textContent || '').replace(/\\s+/g, ' ').trim();
-          if (classifyModelFamily(txt)) modelRowCount += 1;
-          if (classifyEffortLevel(txt, true) || (/^(?:minimal|low|medium|high|extra\\s*high|xhigh|max|极低|低|中|极高|高|最高)\\b/i.test(txt) && txt.length <= 28)) {
+          if (tid === 'model-selector-manage-api-key' || tid === 'model-selector-api-key-note' || /manage api key/i.test(txt)) {
+            hasApiKeyFooter = true;
+            continue;
+          }
+          if (tid === 'model-selector-item' || tid === 'model-selector-orchestrator' || classifyModelFamily(extractNativeRowBaseName(r) || txt)) modelRowCount += 1;
+          if (extractNativeRowEffort(r, true) || (/^(?:minimal|low|medium|high|extra\\s*high|xhigh|max|极低|低|中|极高|高|最高)\\b/i.test(txt) && txt.length <= 28)) {
             effortRowCount += 1;
           }
-          if (/view usage|查看配额与用量|查看猫粮用量/i.test(txt)) hasUsageRow = true;
+          if (tid === 'model-selector-view-usage' || /view usage|查看配额与用量|查看猫粮用量/i.test(txt)) hasUsageRow = true;
         }
-        if (modelRowCount < 2 && !hasUsageRow && effortRowCount < 2) continue;
+        if (modelRowCount < 1 && !hasUsageRow && !hasApiKeyFooter && effortRowCount < 2) continue;
         const rect = box.getBoundingClientRect();
         if (rect.width < 120 || rect.height < 48) continue;
-        if (modelRowCount >= 2 || hasUsageRow) {
-          candidateList.push({ box, rows, modelRowCount, effortRowCount, hasUsageRow, rect });
+        if (modelRowCount >= 1 || hasUsageRow || hasApiKeyFooter) {
+          candidateList.push({ box, rows, modelRowCount, effortRowCount, hasUsageRow, hasApiKeyFooter, rect });
         } else if (effortRowCount >= 2) {
-          candidateList.push({ box, rows, modelRowCount, effortRowCount, hasUsageRow, rect, isEffortOnly: true });
+          candidateList.push({ box, rows, modelRowCount, effortRowCount, hasUsageRow, hasApiKeyFooter, rect, isEffortOnly: true });
         }
       }
 
-      candidateList.sort((a, b) => Number(b.hasUsageRow) - Number(a.hasUsageRow) || b.modelRowCount - a.modelRowCount || a.rect.left - b.rect.left);
+      candidateList.sort((a, b) => Number(b.hasUsageRow || b.hasApiKeyFooter) - Number(a.hasUsageRow || a.hasApiKeyFooter) || b.modelRowCount - a.modelRowCount || a.rect.left - b.rect.left);
       for (let i = 0; i < candidateList.length; i++) {
         const c = candidateList[i];
-        const kind = !c.isEffortOnly && (c.hasUsageRow || (i === 0 && c.modelRowCount >= 3)) ? 'main' : 'submenu';
+        const kind = !c.isEffortOnly && (c.hasUsageRow || c.hasApiKeyFooter || (i === 0 && c.modelRowCount >= 1)) ? 'main' : 'submenu';
         if (kind === 'submenu' && c.isEffortOnly && detectedMainMenus.length === 0) continue;
         setAttrIfChanged(c.box, 'data-gk-mr-menu', kind);
         if (kind === 'main') {
@@ -6021,12 +7516,12 @@ html[data-gk-motion="off"] #\${MODEL_POP_ID} .gk-ms-pulsar {
           // 被动学习：用户悬停打开某模型二级 Thinking effort 子菜单时，实时缓存该模型的真实档位列表
           const activeRow = detectedMainMenus[0].querySelector('[data-highlighted], [data-state="open"], [aria-expanded="true"]');
           if (activeRow) {
-            const rowInfo = parseModelTriggerInfo(String(activeRow.textContent || ''));
+            const rowInfo = parseModelTriggerInfo(extractNativeRowBaseName(activeRow) || String(activeRow.textContent || ''));
             const rowKey = String(rowInfo.modelBaseName || '').toLowerCase();
             if (rowKey && !rowInfo.isOrchestrator) {
               const realLevels = [];
               for (const rr of c.rows) {
-                const lv = classifyEffortLevel(String(rr.textContent || ''), true) || classifyEffortLevel(String(rr.textContent || ''), false);
+                const lv = extractNativeRowEffort(rr, true) || extractNativeRowEffort(rr, false);
                 if (lv && !realLevels.includes(lv)) realLevels.push(lv);
               }
               if (realLevels.length >= 2) {

@@ -138,7 +138,7 @@ export function buildAgyDockPackage(options = {}) {
     version,
     author: 'AEmbers (AGY Dock 适配: HaoAn)',
     description:
-      'Antigravity Swarm & Chat optical theme engine with 5-role anime sprites, 13-slot widget store, Theme Studio MCP v1.0, voice packs, achievements, easter eggs, and community theme store.',
+      'Antigravity Swarm & Chat optical theme engine with 5-role anime sprites, 17-slot widget store, holographic telemetry deck, Theme Studio MCP, voice packs, achievements, mobile bridge, and community theme store.',
     categories: ['ui', 'fun'],
     homepage: 'https://github.com/AEmbers/gemineko-hive',
     type: 'node-cdp',
@@ -170,6 +170,7 @@ export function buildAgyDockPackage(options = {}) {
     'src/host-asar-patcher.mjs',
     'src/startup-asar-patcher.mjs',
     'src/sidecar/self-updater.mjs',
+    'src/sidecar/mobile-daemon-task.mjs',
   ]);
 
   collectFilesRecursively(path.join(repoRoot, 'dist'), 'dist', entries);

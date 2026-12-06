@@ -18,7 +18,7 @@ export function getThemeDomSyncSnippet() {
         root.style.removeProperty('--gk-dock-cat-size');
         root.style.removeProperty('--gk-dock-badge-scale');
         teardownLightCrystalCanvas();
-        for (const id of [THEME_STYLE_ID, COMMUNITY_PACK_STYLE_ID, WIDGET_PACKS_STYLE_ID, AURORA_HOST_ID, HOME_STAGE_ID, HOME_EMBLEM_ID, WATERMARK_ID, LIGHT_GACHA_ID, LIGHT_CRYSTAL_CANVAS_ID, PRIVACY_WS_BTN_ID]) {
+        for (const id of [THEME_STYLE_ID, 'gemineko-cold-theme-preview', COMMUNITY_PACK_STYLE_ID, WIDGET_PACKS_STYLE_ID, AURORA_HOST_ID, HOME_STAGE_ID, HOME_EMBLEM_ID, WATERMARK_ID, LIGHT_GACHA_ID, LIGHT_CRYSTAL_CANVAS_ID, PRIVACY_WS_BTN_ID, PRIVACY_WS_SHOWCASE_ID]) {
           const n = document.getElementById(id);
           if (n) n.remove();
         }
@@ -31,6 +31,7 @@ export function getThemeDomSyncSnippet() {
       }
 
       ensureThemeStyleTag();
+      document.getElementById('gemineko-cold-theme-preview')?.remove();
       reportHostScheme(getHostScheme());
       const presetId = resolveEffectivePresetId();
       const presetObj = THEME_PRESETS[presetId] || THEME_PRESETS['nebula-day'];
@@ -626,7 +627,7 @@ export function getThemeDomSyncSnippet() {
         || document.querySelector('div.h-full.bg-sidebar')
         || document.querySelector('aside');
       if (privacySidebarRoot && typeof privacySidebarRoot.querySelectorAll === 'function') {
-        const KEEP_SB_SEL = '[data-testid="new-conversation-button"], [data-testid="automations-button"], [data-testid="settings-button"], [data-testid="app-icon-new-conversation-button"], #' + PRIVACY_WS_BTN_ID;
+        const KEEP_SB_SEL = '[data-testid="new-conversation-button"], [data-testid="automations-button"], [data-testid="settings-button"], [data-testid="app-icon-new-conversation-button"], #' + PRIVACY_WS_BTN_ID + ', #' + PRIVACY_WS_SHOWCASE_ID;
         const SB_KEEP_TXT_RE = /^(?:New Conversation|开启新喵聊|新对话|Automations|自动托管喵|自动任务|Customizations|猫窝装扮|定制|自定义设置|Settings|猫窝设置|Plugins|猫窝插件|Inbox|收件箱)$/i;
         const keepNavEls = new Set();
         privacySidebarRoot.querySelectorAll('button, a, [role="button"]').forEach((el) => {

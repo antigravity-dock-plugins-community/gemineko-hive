@@ -1,7 +1,7 @@
 {
   "name": "gemineko-hive",
-  "version": "1.0.5",
-  "description": "Gemineko Hive · 基米窝 v1.0：面向 Google Antigravity 的开源主题引擎 × 13 槽位控件商店（Widget Store）× Theme Studio MCP（11 工具对话式定制、4 套高保真模型选择器、星穹双子剧场开屏、5 角色配音与 25 态透明 APNG 伴生猫娘）",
+  "version": "1.2.5",
+  "description": "Gemineko Hive · 基米窝 v1.2：面向 Google Antigravity 的开源主题引擎 × 17 槽位开放控件商店（Widget Store）× 无框全息数据观测台 × Theme Studio MCP × 5 角色动态立绘与手机互联桌面直连总控",
   "type": "module",
   "license": "MIT",
   "author": "AEmbers",
@@ -15,7 +15,7 @@
   "scripts": {
     "build": "node scripts/build-bundle.mjs",
     "package:agy-dock": "node scripts/package-agy-dock.mjs",
-    "test": "node --test tests/gemineko-hive.test.mjs",
+    "test": "node --test tests/gemineko-hive.test.mjs && node --test tests/telemetry-aggregator.test.mjs && node --test tests/mobile-bridge.test.mjs && node --test tests/mobile-desktop-live.test.mjs && node --test tests/desktop-control.test.mjs && node --test tests/mobile-connect-manager.test.mjs && node --test tests/overlay-motion-system.test.mjs && node --test tests/audio-engine-helpers.test.mjs && node --test tests/canvas-perf-helpers.test.mjs && node --test tests/onboarding-fsm.test.mjs && node --test tests/holo-telemetry-deck.test.mjs && node --test tests/privacy-showcase.test.mjs && node --test tests/dock-drag-snap.test.mjs && node --test tests/v238-adapt-and-issues.test.mjs && node --test tests/mobile-workspace.test.mjs",
     "status": "node bin/gemineko-hive.mjs status",
     "apply": "node bin/gemineko-hive.mjs apply",
     "restore": "node bin/gemineko-hive.mjs restore"

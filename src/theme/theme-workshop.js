@@ -2,6 +2,7 @@
  * @file Gemineko Hive 侧边栏「高定光学主题商店 × 精细主题工坊」前端控制器。
  * 在打包阶段通过 build-bundle.mjs 内联至 dist/gemineko-hive.js。
  */
+import { ONBOARDING_DEFAULTS, createOnboardingFsm } from './onboarding-fsm.mjs';
 
 function escWorkshopHtml(str) {
   return String(str ?? '')
@@ -11,6 +12,540 @@ function escWorkshopHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+const TELEMETRY_CACHE_KEY = 'gemineko_telemetry_cache_v1';
+
+const TELEMETRY_ROLE_META = {
+  neon: { id: 'neon', name: 'Neon', title: '霓虹喵', color: '#38BDF8', icon: '✦' },
+  hydrogen: { id: 'hydrogen', name: 'Hydrogen', title: '氢氢喵', color: '#A78BFA', icon: '⚛' },
+  carbon: { id: 'carbon', name: 'Carbon', title: '碳碳喵', color: '#F59E0B', icon: '◈' },
+  claude: { id: 'claude', name: 'Claude', title: '克劳德喵', color: '#F472B6', icon: '✿' },
+  gpt: { id: 'gpt', name: 'GPT', title: '索尔喵', color: '#10B981', icon: '◎' },
+};
+const TELEMETRY_ROLE_ORDER = ['neon', 'hydrogen', 'carbon', 'claude', 'gpt'];
+
+function formatCompactTokens(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return '—';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+function formatDurationShort(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return '—';
+  const totalMin = Math.max(1, Math.round(n / 60_000));
+  const days = Math.floor(totalMin / 1440);
+  const hrs = Math.floor((totalMin % 1440) / 60);
+  const mins = totalMin % 60;
+  if (days > 0) return `${days}d ${hrs}h`;
+  if (hrs > 0) return `${hrs}h ${mins}m`;
+  return `${mins}m`;
+}
+
+function formatPctOrPending(pct, synced) {
+  if (!synced || pct === null || pct === undefined || !Number.isFinite(Number(pct))) return '待同步';
+  return `${Math.max(0, Math.min(100, Math.round(Number(pct))))}%`;
+}
+
+function toFiniteOrNull(val) {
+  if (val === null || val === undefined || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function normalizePctValue(raw) {
+  const n = toFiniteOrNull(raw);
+  if (n === null) return null;
+  return Math.max(0, Math.min(100, Math.round(n > 0 && n <= 1 ? n * 100 : n)));
+}
+
+function normalizeTelemetryOverview(overview, dailyRes) {
+  const ov = overview && typeof overview === 'object' ? overview : {};
+  const cur = ov.current && typeof ov.current === 'object' ? ov.current : {};
+  const q = ov.quota && typeof ov.quota === 'object' ? ov.quota : {};
+  const td = ov.today && typeof ov.today === 'object' ? ov.today : {};
+
+  const usedTok = Math.max(0, Number(cur.contextTokens ?? cur.usedTokens ?? 0) || 0);
+  const limitTok = Math.max(1, Number(cur.contextLimit ?? cur.limitTokens ?? 500_000) || 500_000);
+  const rawRatio = toFiniteOrNull(cur.contextRatio ?? cur.tokenRatio);
+  const ctxPct = cur.contextPct !== undefined && cur.contextPct !== null
+    ? Math.max(0, Math.min(100, Math.round(Number(cur.contextPct) || 0)))
+    : Math.max(0, Math.min(100, Math.round((rawRatio !== null ? rawRatio : usedTok / limitTok) * 100)));
+  const curInput = Math.max(0, Number(cur.inputTokens ?? 0) || 0);
+  const curCache = Math.max(0, Number(cur.cacheReadTokens ?? 0) || 0);
+  const curHitPct = normalizePctValue(cur.cacheHitPct ?? cur.cacheHitRate ?? cur.cacheRatio)
+    ?? (curInput + curCache > 0 ? Math.round((curCache / (curInput + curCache)) * 100) : 0);
+  const curSavedPct = normalizePctValue(cur.savedPct ?? cur.savedRatio) ?? curHitPct;
+
+  const activeGroup = String(q.activeGroup || cur.quotaGroup || 'gemini');
+  const groups = q.groups && typeof q.groups === 'object' ? q.groups : {};
+  const activePool = (groups[activeGroup] && typeof groups[activeGroup] === 'object')
+    ? groups[activeGroup]
+    : (Object.values(groups)[0] || {});
+  const fiveHourRaw = toFiniteOrNull(q.fiveHourRemainingPct ?? activePool.fiveHourRemainingPct);
+  const weeklyRaw = toFiniteOrNull(q.weeklyRemainingPct ?? activePool.weeklyRemainingPct);
+  const effRaw = toFiniteOrNull(q.effectiveRemainingPct ?? activePool.effectiveRemainingPct);
+  const hasAnyPct = fiveHourRaw !== null || weeklyRaw !== null || effRaw !== null;
+  const synced = q.synced === true && hasAnyPct;
+  const fiveHourPct = synced && fiveHourRaw !== null ? Math.max(0, Math.min(100, Math.round(fiveHourRaw))) : null;
+  const weeklyPct = synced && weeklyRaw !== null ? Math.max(0, Math.min(100, Math.round(weeklyRaw))) : null;
+  const effectivePct = synced && effRaw !== null
+    ? Math.max(0, Math.min(100, Math.round(effRaw)))
+    : (synced ? Math.min(...[fiveHourPct, weeklyPct].filter((v) => v !== null)) : null);
+  const nowMs = Date.now();
+  const fiveHourResetAtMs = Number(q.fiveHourResetAtMs ?? activePool.fiveHourResetAtMs ?? 0) || 0;
+  const weeklyResetAtMs = Number(q.weeklyResetAtMs ?? activePool.weeklyResetAtMs ?? 0) || 0;
+  const resetAtMs = Number(q.resetAtMs ?? activePool.resetAtMs ?? (fiveHourResetAtMs || weeklyResetAtMs)) || 0;
+  const etaMs = toFiniteOrNull(q.etaMs ?? activePool.etaMs);
+  const fiveHourEtaMs = toFiniteOrNull(q.fiveHourEtaMs ?? activePool.fiveHourEtaMs);
+  const weeklyEtaMs = toFiniteOrNull(q.weeklyEtaMs ?? activePool.weeklyEtaMs);
+  const quotaLow = synced && (q.state === 'low' || (effectivePct !== null && effectivePct <= 20));
+
+  const tdInput = Math.max(0, Number(td.inputTokens ?? 0) || 0);
+  const tdOutput = Math.max(0, Number(td.outputTokens ?? 0) || 0);
+  const tdCache = Math.max(0, Number(td.cacheReadTokens ?? 0) || 0);
+  const tdTotal = Math.max(0, Number(td.totalTokens ?? (tdInput + tdOutput + tdCache)) || 0);
+  const tdHitPct = normalizePctValue(td.cacheHitPct ?? td.cacheHitRate ?? td.cacheRatio)
+    ?? (tdInput + tdCache > 0 ? Math.round((tdCache / (tdInput + tdCache)) * 100) : 0);
+
+  const rawRoles = Array.isArray(ov.roles)
+    ? ov.roles
+    : TELEMETRY_ROLE_ORDER.map((id) => ({ role: id, ...(ov.roles && typeof ov.roles === 'object' ? ov.roles[id] : {}) }));
+  const roleMap = new Map();
+  for (const id of TELEMETRY_ROLE_ORDER) {
+    roleMap.set(id, { ...TELEMETRY_ROLE_META[id], turns: 0, tokens: 0, cacheReadTokens: 0, favoriteTool: '', isMvp: false });
+  }
+  for (const item of rawRoles) {
+    if (!item || typeof item !== 'object') continue;
+    const id = String(item.role || item.id || '').toLowerCase();
+    const meta = TELEMETRY_ROLE_META[id] || { id, name: item.name || id, title: item.title || id, color: '#8B5CF6', icon: '✦' };
+    roleMap.set(id, {
+      ...meta,
+      turns: Math.max(0, Number(item.turns ?? item.rounds ?? 0) || 0),
+      tokens: Math.max(0, Number(item.tokens ?? item.totalTokens ?? 0) || 0),
+      cacheReadTokens: Math.max(0, Number(item.cacheReadTokens ?? 0) || 0),
+      favoriteTool: String(item.favoriteTool || item.topTool || ''),
+      sharePct: toFiniteOrNull(item.sharePct),
+      isMvp: Boolean(item.isMvp),
+    });
+  }
+  const roles = [...roleMap.values()].sort((a, b) => (b.tokens - a.tokens) || (b.turns - a.turns));
+  const totalRoleTokens = roles.reduce((s, r) => s + r.tokens, 0);
+  const totalRoleTurns = roles.reduce((s, r) => s + r.turns, 0);
+  for (const r of roles) {
+    if (r.sharePct === null) {
+      r.sharePct = totalRoleTokens > 0
+        ? Math.round((r.tokens / totalRoleTokens) * 100)
+        : (totalRoleTurns > 0 ? Math.round((r.turns / totalRoleTurns) * 100) : 0);
+    }
+  }
+  const hasExplicitMvp = roles.some((r) => r.isMvp);
+  if (!hasExplicitMvp && roles[0] && (roles[0].tokens > 0 || roles[0].turns > 0)) {
+    roles[0].isMvp = true;
+  }
+  const mvpRole = roles.find((r) => r.isMvp) || (roles[0] && (roles[0].tokens > 0 || roles[0].turns > 0) ? roles[0] : null);
+
+  const dailyRaw = Array.isArray(dailyRes?.days)
+    ? dailyRes.days
+    : (Array.isArray(dailyRes?.daily)
+      ? dailyRes.daily
+      : (Array.isArray(dailyRes?.daily30d)
+        ? dailyRes.daily30d
+        : (Array.isArray(dailyRes) ? dailyRes : (Array.isArray(ov.daily30d) ? ov.daily30d : []))));
+  const daily30d = dailyRaw.slice(-30).map((d) => {
+    const inp = Math.max(0, Number(d?.inputTokens ?? 0) || 0);
+    const outp = Math.max(0, Number(d?.outputTokens ?? 0) || 0);
+    const cr = Math.max(0, Number(d?.cacheReadTokens ?? 0) || 0);
+    const tot = Math.max(0, Number(d?.totalTokens ?? (inp + outp + cr)) || 0);
+    const hit = normalizePctValue(d?.cacheHitPct ?? d?.cacheHitRate)
+      ?? (inp + cr > 0 ? Math.round((cr / (inp + cr)) * 100) : 0);
+    return {
+      date: String(d?.date || ''),
+      totalTokens: tot,
+      cacheReadTokens: cr,
+      turns: Math.max(0, Number(d?.turns ?? d?.rounds ?? 0) || 0),
+      cacheHitPct: hit,
+    };
+  });
+
+  const rawHeat = ov.heatmap18w;
+  const flatHeat = Array.isArray(rawHeat?.weeks)
+    ? rawHeat.weeks.flat()
+    : (Array.isArray(rawHeat?.days)
+      ? rawHeat.days
+      : (Array.isArray(rawHeat) ? (Array.isArray(rawHeat[0]) ? rawHeat.flat() : rawHeat) : []));
+  const heatDays = flatHeat.slice(-126).map((cell) => ({
+    date: String(cell?.date || ''),
+    totalTokens: Math.max(0, Number(cell?.totalTokens ?? cell?.tokens ?? 0) || 0),
+    turns: Math.max(0, Number(cell?.turns ?? cell?.count ?? 0) || 0),
+    cacheHitPct: normalizePctValue(cell?.cacheHitPct ?? cell?.cacheHitRate) ?? 0,
+    level: Math.max(0, Math.min(4, Math.round(Number(cell?.level ?? 0) || 0))),
+  }));
+  while (heatDays.length < 126) {
+    heatDays.unshift({ date: '', totalTokens: 0, turns: 0, cacheHitPct: 0, level: 0 });
+  }
+  const maxHeatTok = Math.max(1, ...heatDays.map((d) => d.totalTokens));
+  for (const d of heatDays) {
+    if (d.level === 0 && d.totalTokens > 0) {
+      const ratio = d.totalTokens / maxHeatTok;
+      d.level = ratio >= 0.72 ? 4 : (ratio >= 0.44 ? 3 : (ratio >= 0.18 ? 2 : 1));
+    }
+  }
+
+  const topSessions = (Array.isArray(ov.topSessions) ? ov.topSessions : []).slice(0, 8).map((s) => {
+    const sUsed = Math.max(0, Number(s?.contextTokens ?? s?.usedTokens ?? 0) || 0);
+    const sLim = Math.max(1, Number(s?.contextLimit ?? s?.limitTokens ?? 500_000) || 500_000);
+    const sPct = s?.contextPct !== undefined && s?.contextPct !== null
+      ? Math.max(0, Math.min(100, Math.round(Number(s.contextPct) || 0)))
+      : Math.max(0, Math.min(100, Math.round((sUsed / sLim) * 100)));
+    const sRole = String(s?.role || 'neon').toLowerCase();
+    return {
+      conversationId: String(s?.conversationId || s?.id || ''),
+      title: String(s?.title || s?.label || s?.conversationId || '未命名星轨会话'),
+      model: String(s?.model || 'gemini-4-neon'),
+      role: TELEMETRY_ROLE_META[sRole] ? sRole : 'neon',
+      contextTokens: sUsed,
+      contextLimit: sLim,
+      contextPct: sPct,
+      totalTokens: Math.max(0, Number(s?.totalTokens ?? sUsed) || 0),
+      turns: Math.max(0, Number(s?.turns ?? 0) || 0),
+      checkpointStep: Math.max(0, Number(s?.checkpointStep ?? 0) || 0),
+    };
+  });
+
+  return {
+    generatedAt: ov.generatedAt || new Date().toISOString(),
+    current: {
+      conversationId: String(cur.conversationId || ''),
+      model: String(cur.model || 'gemini-4-neon'),
+      role: TELEMETRY_ROLE_META[String(cur.role || '').toLowerCase()] ? String(cur.role).toLowerCase() : 'neon',
+      contextTokens: usedTok,
+      contextLimit: limitTok,
+      contextPct: ctxPct,
+      checkpointStep: Math.max(0, Number(cur.checkpointStep ?? 0) || 0),
+      lastTurnTokens: Math.max(0, Number(cur.lastTurnTokens ?? cur.turnDeltaTokens ?? 0) || 0),
+      cacheReadTokens: curCache,
+      cacheHitPct: curHitPct,
+      savedPct: curSavedPct,
+      active: Boolean(cur.active),
+    },
+    quota: {
+      synced,
+      planTier: String(q.planTier || 'unknown'),
+      aiCredits: toFiniteOrNull(q.aiCredits),
+      activeGroup,
+      fiveHourPct,
+      weeklyPct,
+      effectivePct,
+      fiveHourResetInMs: fiveHourResetAtMs > nowMs ? fiveHourResetAtMs - nowMs : 0,
+      weeklyResetInMs: weeklyResetAtMs > nowMs ? weeklyResetAtMs - nowMs : 0,
+      resetInMs: resetAtMs > nowMs ? resetAtMs - nowMs : 0,
+      etaMs,
+      fiveHourEtaMs,
+      weeklyEtaMs,
+      low: quotaLow,
+      groups,
+      observedAtMs: Number(q.observedAtMs || 0) || 0,
+    },
+    today: {
+      turns: Math.max(0, Number(td.turns ?? td.rounds ?? 0) || 0),
+      totalTokens: tdTotal,
+      cacheReadTokens: tdCache,
+      cacheHitPct: tdHitPct,
+      sessionsCount: Math.max(0, Number(td.sessionsCount ?? td.activeSessions ?? 0) || 0),
+    },
+    roles,
+    mvpRole,
+    daily30d,
+    heatDays,
+    topSessions,
+    highPressure: ctxPct >= 85 || quotaLow,
+  };
+}
+
+function pickCatgirlCommentary(norm) {
+  const roleMeta = TELEMETRY_ROLE_META[norm.current.role] || TELEMETRY_ROLE_META.neon;
+  if (norm.current.contextPct >= 85) {
+    return `${roleMeta.title}：上下文已达 ${norm.current.contextPct}% 临界区，建议准备压缩或开新对话防失忆喵~`;
+  }
+  if (norm.quota.low) {
+    return `${roleMeta.title}：当前配额余量仅 ${formatPctOrPending(norm.quota.effectivePct, norm.quota.synced)}，省着点投喂猫粮喵！`;
+  }
+  if (!norm.quota.synced) {
+    return `${roleMeta.title}：本地战报已就绪，点击「同步官方配额」即可把 5h 与周猫粮余量接进来~`;
+  }
+  if (norm.today.cacheHitPct >= 65) {
+    return `${roleMeta.title}：今日缓存折射率 ${norm.today.cacheHitPct}%，复用了大量记忆块，相当会过日子喵！`;
+  }
+  if (norm.today.turns === 0) {
+    return `${roleMeta.title}：星穹观测台校准完成，随时待命陪你开写第一行代码喵~`;
+  }
+  return `${roleMeta.title}：今日已推进 ${norm.today.turns} 轮协作，星轨稳健运行中~`;
+}
+
+function buildTrend30dSvg(daily30d) {
+  if (!daily30d.length) {
+    return '<div class="gn-tm-empty">暂无近 30 天本地对话消耗记录</div>';
+  }
+  const w = 640;
+  const h = 160;
+  const padL = 12;
+  const padR = 12;
+  const padT = 14;
+  const padB = 22;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const maxTok = Math.max(1, ...daily30d.map((d) => d.totalTokens));
+  const stepX = daily30d.length > 1 ? plotW / (daily30d.length - 1) : plotW;
+
+  const tokPts = daily30d.map((d, idx) => {
+    const x = daily30d.length === 1 ? padL + plotW / 2 : padL + idx * stepX;
+    const y = padT + plotH - (d.totalTokens / maxTok) * plotH;
+    return { x, y, d };
+  });
+  const hitPts = daily30d.map((d, idx) => {
+    const x = daily30d.length === 1 ? padL + plotW / 2 : padL + idx * stepX;
+    const y = padT + plotH - (Math.max(0, Math.min(100, d.cacheHitPct)) / 100) * plotH;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+
+  const linePath = tokPts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+  const areaPath = `${linePath} L${tokPts[tokPts.length - 1].x.toFixed(1)},${(padT + plotH).toFixed(1)} L${tokPts[0].x.toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+  const dotsHtml = tokPts.map((p) => {
+    const tip = `${p.d.date || '未知日期'} · ${formatCompactTokens(p.d.totalTokens)} tokens · 缓存 ${p.d.cacheHitPct}% · ${p.d.turns} 轮`;
+    return `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3.2" class="gn-tm-svg-dot"><title>${escWorkshopHtml(tip)}</title></circle>`;
+  }).join('');
+
+  const firstDate = escWorkshopHtml(daily30d[0]?.date?.slice(5) || '');
+  const midDate = escWorkshopHtml(daily30d[Math.floor(daily30d.length / 2)]?.date?.slice(5) || '');
+  const lastDate = escWorkshopHtml(daily30d[daily30d.length - 1]?.date?.slice(5) || '');
+
+  return `
+    <svg class="gn-tm-trend-svg" viewBox="0 0 ${w} ${h}" width="100%" height="160" preserveAspectRatio="none" role="img" aria-label="30天Token与缓存趋势图">
+      <defs>
+        <linearGradient id="gnTmAreaGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.42" />
+          <stop offset="58%" stop-color="#8B5CF6" stop-opacity="0.18" />
+          <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0.01" />
+        </linearGradient>
+        <linearGradient id="gnTmLineGrad" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0%" stop-color="#38BDF8" />
+          <stop offset="55%" stop-color="#8B5CF6" />
+          <stop offset="100%" stop-color="#EC4899" />
+        </linearGradient>
+      </defs>
+      <line x1="${padL}" y1="${padT}" x2="${w - padR}" y2="${padT}" class="gn-tm-grid-line" />
+      <line x1="${padL}" y1="${(padT + plotH / 2).toFixed(1)}" x2="${w - padR}" y2="${(padT + plotH / 2).toFixed(1)}" class="gn-tm-grid-line" />
+      <line x1="${padL}" y1="${padT + plotH}" x2="${w - padR}" y2="${padT + plotH}" class="gn-tm-grid-line" />
+      <path d="${areaPath}" fill="url(#gnTmAreaGrad)" />
+      <path d="${linePath}" fill="none" stroke="url(#gnTmLineGrad)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+      <polyline points="${hitPts.join(' ')}" fill="none" stroke="#F472B6" stroke-width="1.5" stroke-dasharray="4 3" opacity="0.86" />
+      ${dotsHtml}
+      <text x="${padL}" y="${h - 5}" class="gn-tm-axis-lbl">${firstDate}</text>
+      <text x="${w / 2}" y="${h - 5}" text-anchor="middle" class="gn-tm-axis-lbl">${midDate}</text>
+      <text x="${w - padR}" y="${h - 5}" text-anchor="end" class="gn-tm-axis-lbl">${lastDate}</text>
+    </svg>
+  `;
+}
+
+function buildHeatmap18wSvg(heatDays) {
+  const cols = 18;
+  const rows = 7;
+  const cell = 18;
+  const padX = 12;
+  const padY = 12;
+  const w = padX * 2 + cols * cell;
+  const h = padY * 2 + rows * cell;
+  const colors = ['rgba(148,163,184,0.28)', '#38BDF8', '#818CF8', '#C084FC', '#FBBF24'];
+  const radii = [1.7, 3.1, 4.3, 5.4, 6.4];
+  const nodes = [];
+
+  for (let i = 0; i < Math.min(126, heatDays.length); i++) {
+    const col = Math.floor(i / rows);
+    const row = i % rows;
+    const cx = padX + col * cell + cell / 2;
+    const cy = padY + row * cell + cell / 2;
+    const cellData = heatDays[i];
+    const lv = cellData.level;
+    const fill = colors[lv] || colors[0];
+    const r = radii[lv] || radii[0];
+    const tip = cellData.date
+      ? `${cellData.date} · ${formatCompactTokens(cellData.totalTokens)} tokens · ${cellData.turns} 轮 · 缓存 ${cellData.cacheHitPct}%`
+      : '无活动记录';
+
+    if (lv >= 3) {
+      const flare = r + 2.2;
+      nodes.push(
+        `<g class="gn-tm-star-cell"><title>${escWorkshopHtml(tip)}</title><circle cx="${cx}" cy="${cy}" r="${(r + 1.8).toFixed(1)}" fill="${fill}" opacity="0.24" /><polygon points="${cx},${cy - flare} ${cx + 1.4},${cy - 1.4} ${cx + flare},${cy} ${cx + 1.4},${cy + 1.4} ${cx},${cy + flare} ${cx - 1.4},${cy + 1.4} ${cx - flare},${cy} ${cx - 1.4},${cy - 1.4}" fill="${fill}" /><circle cx="${cx}" cy="${cy}" r="${(r * 0.45).toFixed(1)}" fill="#FFFFFF" opacity="0.9" /></g>`,
+      );
+    } else {
+      nodes.push(
+        `<circle cx="${cx}" cy="${cy}" r="${r.toFixed(1)}" fill="${fill}" opacity="${lv === 0 ? '0.45' : '0.9'}"><title>${escWorkshopHtml(tip)}</title></circle>`,
+      );
+    }
+  }
+
+  return `
+    <svg class="gn-tm-heat-svg" viewBox="0 0 ${w} ${h}" width="100%" height="146" preserveAspectRatio="xMidYMid meet" role="img" aria-label="18周星海活跃图">
+      ${nodes.join('')}
+    </svg>
+  `;
+}
+
+async function renderTelemetryCardCanvas(norm, logoSrc) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 960;
+  canvas.height = 540;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas 2D unavailable');
+
+  const bg = ctx.createLinearGradient(0, 0, 960, 540);
+  bg.addColorStop(0, '#090D1F');
+  bg.addColorStop(0.52, '#131836');
+  bg.addColorStop(1, '#1A1130');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, 960, 540);
+
+  const glow1 = ctx.createRadialGradient(180, 120, 10, 180, 120, 320);
+  glow1.addColorStop(0, 'rgba(56, 189, 248, 0.24)');
+  glow1.addColorStop(1, 'rgba(56, 189, 248, 0)');
+  ctx.fillStyle = glow1;
+  ctx.fillRect(0, 0, 960, 540);
+
+  const glow2 = ctx.createRadialGradient(800, 420, 10, 800, 420, 340);
+  glow2.addColorStop(0, 'rgba(236, 72, 153, 0.20)');
+  glow2.addColorStop(1, 'rgba(236, 72, 153, 0)');
+  ctx.fillStyle = glow2;
+  ctx.fillRect(0, 0, 960, 540);
+
+  // Subtle starfield
+  for (let i = 0; i < 42; i++) {
+    const sx = (i * 197 + 43) % 940 + 10;
+    const sy = (i * 131 + 29) % 520 + 10;
+    ctx.fillStyle = i % 5 === 0 ? 'rgba(251,191,36,0.55)' : 'rgba(226,232,240,0.35)';
+    ctx.beginPath();
+    ctx.arc(sx, sy, i % 4 === 0 ? 1.8 : 1.1, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const drawRoundedCard = (x, y, w, h, r, strokeCol) => {
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, r);
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.56)';
+    ctx.fill();
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = strokeCol || 'rgba(148, 163, 184, 0.24)';
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  // Header
+  ctx.fillStyle = '#F8FAFC';
+  ctx.font = '700 28px system-ui, -apple-system, "Segoe UI", sans-serif';
+  ctx.fillText('✦ Gemineko Hive · 星穹算力战报', 42, 62);
+  const dateStr = new Date().toISOString().slice(0, 10);
+  ctx.fillStyle = '#94A3B8';
+  ctx.font = '500 15px ui-monospace, SFMono-Regular, monospace';
+  ctx.fillText(`${dateStr} · Plan: ${norm.quota.planTier.toUpperCase()}`, 44, 90);
+
+  // 3 main metric cards
+  drawRoundedCard(40, 114, 280, 178, 16, 'rgba(56, 189, 248, 0.36)');
+  drawRoundedCard(340, 114, 280, 178, 16, 'rgba(167, 139, 250, 0.36)');
+  drawRoundedCard(640, 114, 280, 178, 16, 'rgba(244, 114, 182, 0.36)');
+
+  // Card 1: Quota 5h & Weekly
+  ctx.fillStyle = '#7DD3FC';
+  ctx.font = '700 14px system-ui, sans-serif';
+  ctx.fillText('双轨猫粮配额', 62, 146);
+  ctx.fillStyle = '#F8FAFC';
+  ctx.font = '700 26px ui-monospace, monospace';
+  ctx.fillText(`5h: ${formatPctOrPending(norm.quota.fiveHourPct, norm.quota.synced)}`, 62, 188);
+  ctx.fillText(`周: ${formatPctOrPending(norm.quota.weeklyPct, norm.quota.synced)}`, 62, 226);
+  ctx.fillStyle = '#94A3B8';
+  ctx.font = '500 13px system-ui, sans-serif';
+  ctx.fillText(norm.quota.synced ? `预估续航 ETA: ${formatDurationShort(norm.quota.etaMs)}` : '待从 Models & Usage 同步', 62, 266);
+
+  // Card 2: Today & Cache
+  ctx.fillStyle = '#C4B5FD';
+  ctx.font = '700 14px system-ui, sans-serif';
+  ctx.fillText('今日算力与缓存折射', 362, 146);
+  ctx.fillStyle = '#F8FAFC';
+  ctx.font = '700 28px ui-monospace, monospace';
+  ctx.fillText(formatCompactTokens(norm.today.totalTokens), 362, 188);
+  ctx.fillStyle = '#34D399';
+  ctx.font = '700 20px ui-monospace, monospace';
+  ctx.fillText(`缓存命中 ${norm.today.cacheHitPct}%`, 362, 226);
+  ctx.fillStyle = '#94A3B8';
+  ctx.font = '500 13px system-ui, sans-serif';
+  ctx.fillText(`今日 ${norm.today.turns} 轮 · 上下文 ${norm.current.contextPct}%`, 362, 266);
+
+  // Card 3: MVP Hakimi
+  const mvp = norm.mvpRole || norm.roles[0];
+  ctx.fillStyle = '#F9A8D4';
+  ctx.font = '700 14px system-ui, sans-serif';
+  ctx.fillText('本周劳模 MVP 哈基米', 662, 146);
+  ctx.fillStyle = mvp?.color || '#38BDF8';
+  ctx.font = '700 26px system-ui, sans-serif';
+  ctx.fillText(`${mvp?.icon || '✦'} ${mvp?.title || '霓虹喵'}`, 662, 190);
+  ctx.fillStyle = '#E2E8F0';
+  ctx.font = '600 16px ui-monospace, monospace';
+  ctx.fillText(`${mvp?.turns || 0} 轮 · ${formatCompactTokens(mvp?.tokens || 0)}`, 662, 226);
+  ctx.fillStyle = '#94A3B8';
+  ctx.font = '500 13px system-ui, sans-serif';
+  ctx.fillText(`占比 ${mvp?.sharePct || 0}%${mvp?.favoriteTool ? ` · 常用 ${mvp.favoriteTool}` : ''}`, 662, 266);
+
+  // Role distribution strip
+  drawRoundedCard(40, 310, 880, 108, 16, 'rgba(148, 163, 184, 0.24)');
+  ctx.fillStyle = '#CBD5E1';
+  ctx.font = '700 14px system-ui, sans-serif';
+  ctx.fillText('5 哈基米出勤星阵', 62, 340);
+  norm.roles.slice(0, 5).forEach((r, idx) => {
+    const rx = 62 + idx * 170;
+    ctx.fillStyle = r.color;
+    ctx.beginPath();
+    ctx.arc(rx + 6, 368, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#F8FAFC';
+    ctx.font = '600 14px system-ui, sans-serif';
+    ctx.fillText(r.title, rx + 18, 373);
+    ctx.fillStyle = '#94A3B8';
+    ctx.font = '500 12px ui-monospace, monospace';
+    ctx.fillText(`${r.turns}轮 · ${r.sharePct}%`, rx + 18, 395);
+  });
+
+  // Catgirl commentary banner
+  drawRoundedCard(40, 434, 880, 62, 14, 'rgba(167, 139, 250, 0.34)');
+  ctx.fillStyle = '#F1F5F9';
+  ctx.font = '600 15px system-ui, sans-serif';
+  ctx.fillText(`💬 ${pickCatgirlCommentary(norm).slice(0, 56)}`, 62, 470);
+
+  if (logoSrc && /^data:image\//i.test(logoSrc)) {
+    try {
+      const img = new Image();
+      await new Promise((resolve) => {
+        img.onload = resolve;
+        img.onerror = resolve;
+        img.src = logoSrc;
+      });
+      if (img.naturalWidth > 0) {
+        ctx.drawImage(img, 868, 42, 48, 48);
+      }
+    } catch {}
+  }
+
+  const blob = await new Promise((resolve) => {
+    if (typeof canvas.toBlob === 'function') {
+      canvas.toBlob((b) => resolve(b), 'image/png');
+    } else {
+      resolve(null);
+    }
+  });
+  const dataUrl = canvas.toDataURL('image/png');
+  return { blob, dataUrl };
+}
+
 /**
  * 初始化侧边栏双 Tab 主题商店/工坊控制器。
  * @param {{ hostApi: Function, sidecarBanner: (text: string) => void, onThemeConfigChange?: (cfg: any) => void }} deps
@@ -18,13 +553,14 @@ function escWorkshopHtml(str) {
 export function createThemeWorkshopController(deps) {
   const urlParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search || '') : new URLSearchParams();
   const isEmbedWorkshop = urlParams.get('embed') === 'workshop';
-  const ALLOWED_TABS = new Set(['store', 'widgets', 'workshop', 'achievements']);
+  const ALLOWED_TABS = new Set(['store', 'widgets', 'workshop', 'telemetry', 'mobile']);
   const initTabParam = String(urlParams.get('tab') || '').trim().toLowerCase();
+  const mappedInitTab = initTabParam === 'achievements' ? 'widgets' : initTabParam;
   let userClosedManually = false;
 
   const state = {
     open: false,
-    tab: ALLOWED_TABS.has(initTabParam) ? initTabParam : 'store',
+    tab: ALLOWED_TABS.has(mappedInitTab) ? mappedInitTab : 'store',
     config: null,
     presets: {},
     rolePalettes: {},
@@ -35,7 +571,7 @@ export function createThemeWorkshopController(deps) {
     widgetSlotsCatalog: [],
     widgetRegistry: [],
     widgetRegistrySource: 'bundled',
-    widgetFilterSlot: 'all',
+    widgetFilterSlot: initTabParam === 'achievements' ? 'character-skin' : 'all',
     widgetSearchQuery: '',
     widgetShareResult: null,
     github: null,
@@ -54,16 +590,710 @@ export function createThemeWorkshopController(deps) {
     alchemy: null,
     hostAsar: null,
     hostAsarCmdHint: '',
-    achievementsData: null,
+    skinsStatus: null,
     voiceStatus: null,
     backendStale: false,
     sidecarRestarting: false,
     selfUpdate: null,
     selfUpdatePending: false,
+    telemetryData: null,
+    telemetryDaily: null,
+    telemetryLoading: false,
+    telemetryError: '',
+    telemetryOffline: false,
+    telemetryUpdatedAt: 0,
+    telemetryCardUrl: '',
+    telemetryCardGenerating: false,
+    mobileConnect: null,
+    mobileConnectLoading: false,
+    mobileConnectError: '',
+    mobileConnectPending: '',
+    mobilePairSession: null,
+    mobileDraft: {
+      bridgePort: '',
+      host: '',
+      port: '',
+      username: '',
+      remotePort: '',
+      hostFingerprint: '',
+    },
+    collapsedGroups: {},
+    staggerPass: false,
   };
 
   let confirmResetTimer = null;
   let widgetSearchDebounceTimer = null;
+  let telemetryCardBlob = null;
+  let telemetryPollTimer = null;
+  let telemetrySyncBound = false;
+  let lastFocusedElement = null;
+  let savedScrollY = null;
+  let bodyScrollLocked = false;
+  let pendingCardStagger = false;
+  let pendingFocusEntry = false;
+  let closeTransitionTimer = null;
+  let keydownTrapBound = false;
+
+  const onboardingCfg = ONBOARDING_DEFAULTS;
+  const onboardingFsm = createOnboardingFsm({
+    storageKey: onboardingCfg.storageKey,
+    steps: [
+      {
+        id: 'workshop-primary-entry',
+        title: '一键预设 / 控件商店',
+        hint: '点此一键套用预设',
+      },
+    ],
+  });
+
+  let onboardingIdleTimer = null;
+  let onboardingHintAutoTimer = null;
+  let onboardingHintExitTimer = null;
+  let onboardingOverlayExitTimer = null;
+  let onboardingRepositionRaf = null;
+  let onboardingListenersBound = false;
+  let onboardingRootListenersTarget = null;
+  let onboardingTargetEl = null;
+
+  function ensureOnboardingStyleTag() {
+    if (typeof document === 'undefined' || !document.head) return;
+    const styleId = 'gn-ws-onboarding-styles';
+    if (document.getElementById(styleId)) return;
+    const dimAlpha = Number.isFinite(Number(onboardingCfg.spotlightDimAlpha))
+      ? Math.max(0.1, Math.min(0.95, Number(onboardingCfg.spotlightDimAlpha)))
+      : 0.7;
+    const style = document.createElement('style');
+    style.id = styleId;
+    style.textContent = `
+      .gn-onb-overlay {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        z-index: var(--gk-z-modal, 2147483640);
+        opacity: 1;
+        transition: opacity var(--gk-dur-base, 220ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+      }
+      .gn-onb-overlay.is-entering,
+      .gn-onb-overlay.is-exiting {
+        opacity: 0;
+      }
+      .gn-onb-spotlight-ring {
+        position: fixed;
+        border-radius: 12px;
+        pointer-events: none;
+        border: 2px solid rgba(167, 139, 250, 0.92);
+        box-shadow: 0 0 0 9999px rgba(6, 8, 18, ${dimAlpha}), 0 0 0 4px rgba(56, 189, 248, 0.28);
+        opacity: 1;
+        transform: scale(1);
+        transition:
+          opacity var(--gk-dur-base, 220ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+          transform var(--gk-dur-base, 220ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+      }
+      .gn-onb-overlay.is-entering .gn-onb-spotlight-ring,
+      .gn-onb-overlay.is-exiting .gn-onb-spotlight-ring {
+        opacity: 0;
+        transform: scale(0.95);
+      }
+      .gn-onb-skip-btn {
+        position: fixed;
+        top: 16px;
+        right: 16px;
+        pointer-events: auto;
+        z-index: var(--gk-z-popover, 2147483610);
+        padding: 6px 12px;
+        border-radius: 999px;
+        border: 1px solid rgba(148, 163, 184, 0.38);
+        background: rgba(15, 23, 42, 0.9);
+        color: #F8FAFC;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+        box-shadow: 0 8px 22px rgba(2, 6, 23, 0.42);
+        opacity: 1;
+        transform: translate3d(0, 0, 0);
+        transition:
+          opacity var(--gk-dur-fast, 160ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+          transform var(--gk-dur-fast, 160ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+      }
+      .gn-onb-skip-btn:hover {
+        transform: translate3d(0, -1px, 0);
+      }
+      .gn-onb-card {
+        position: fixed;
+        pointer-events: auto;
+        z-index: var(--gk-z-popover, 2147483610);
+        width: min(272px, calc(100vw - 24px));
+        padding: 11px 13px;
+        border-radius: 12px;
+        border: 1px solid rgba(167, 139, 250, 0.45);
+        background: rgba(15, 23, 42, 0.95);
+        color: #F8FAFC;
+        box-shadow: 0 14px 32px rgba(2, 6, 23, 0.5);
+        opacity: 1;
+        transform: translate3d(0, 0, 0) scale(1);
+        transition:
+          opacity var(--gk-dur-base, 220ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+          transform var(--gk-dur-base, 220ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+      }
+      .gn-onb-overlay.is-entering .gn-onb-card,
+      .gn-onb-overlay.is-exiting .gn-onb-card {
+        opacity: 0;
+        transform: translate3d(0, 6px, 0) scale(0.95);
+      }
+      .gn-onb-card-title {
+        font-size: 12.5px;
+        font-weight: 800;
+        color: #E0E7FF;
+        margin-bottom: 4px;
+      }
+      .gn-onb-card-desc {
+        font-size: 11.5px;
+        line-height: 1.45;
+        color: #CBD5E1;
+        margin-bottom: 9px;
+      }
+      .gn-onb-card-actions {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 6px;
+      }
+      .gn-onb-done-btn {
+        padding: 5px 11px;
+        border-radius: 999px;
+        border: 1px solid rgba(139, 92, 246, 0.65);
+        background: linear-gradient(135deg, #6366F1, #8B5CF6);
+        color: #FFFFFF;
+        font-size: 11.5px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      .gn-onb-hint {
+        position: fixed;
+        pointer-events: none;
+        z-index: var(--gk-z-tooltip, 2147483620);
+        padding: 6px 11px;
+        border-radius: 999px;
+        border: 1px solid rgba(56, 189, 248, 0.48);
+        background: rgba(15, 23, 42, 0.95);
+        color: #E0F2FE;
+        font-size: 11.5px;
+        font-weight: 700;
+        white-space: nowrap;
+        box-shadow: 0 8px 20px rgba(2, 6, 23, 0.45);
+        opacity: 1;
+        transform: translate3d(0, 0, 0) scale(1);
+        transition:
+          opacity var(--gk-dur-fast, 160ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+          transform var(--gk-dur-fast, 160ms) var(--gk-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+      }
+      .gn-onb-hint.is-entering,
+      .gn-onb-hint.is-exiting {
+        opacity: 0;
+        transform: translate3d(0, 4px, 0) scale(0.95);
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .gn-onb-overlay,
+        .gn-onb-spotlight-ring,
+        .gn-onb-skip-btn,
+        .gn-onb-card,
+        .gn-onb-hint {
+          transition-duration: 0.01ms !important;
+          animation-duration: 0.01ms !important;
+        }
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  function clearOnboardingTimers() {
+    if (onboardingIdleTimer) {
+      clearTimeout(onboardingIdleTimer);
+      onboardingIdleTimer = null;
+    }
+    if (onboardingHintAutoTimer) {
+      clearTimeout(onboardingHintAutoTimer);
+      onboardingHintAutoTimer = null;
+    }
+    if (onboardingHintExitTimer) {
+      clearTimeout(onboardingHintExitTimer);
+      onboardingHintExitTimer = null;
+    }
+    if (onboardingOverlayExitTimer) {
+      clearTimeout(onboardingOverlayExitTimer);
+      onboardingOverlayExitTimer = null;
+    }
+    if (onboardingRepositionRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(onboardingRepositionRaf);
+      onboardingRepositionRaf = null;
+    }
+  }
+
+  function removeOnboardingLayerImmediate() {
+    if (typeof document === 'undefined') return;
+    const layer = document.getElementById('gn-ws-onboarding-layer');
+    if (layer && layer.parentNode) {
+      layer.remove();
+    }
+    onboardingTargetEl = null;
+  }
+
+  function findOnboardingTargetEl() {
+    if (typeof document === 'undefined') return null;
+    const rootEl = document.getElementById('gn-theme-workshop');
+    if (!rootEl || rootEl.classList.contains('hidden')) return null;
+    const selectors = [
+      '[data-ws-preset]',
+      '[data-ws-activate]',
+      '[data-ws-tab="widgets"]',
+      '[data-ws-tab="store"]',
+    ];
+    for (const sel of selectors) {
+      const candidates = rootEl.querySelectorAll(sel);
+      for (const node of candidates) {
+        if (!node || node.disabled) continue;
+        const rect = typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null;
+        if (!rect || (rect.width > 0 && rect.height > 0)) {
+          return node;
+        }
+      }
+    }
+    return null;
+  }
+
+  function positionOnboardingElements() {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const layer = document.getElementById('gn-ws-onboarding-layer');
+    if (!layer) return;
+    const target = onboardingTargetEl && onboardingTargetEl.isConnected
+      ? onboardingTargetEl
+      : findOnboardingTargetEl();
+    if (!target || typeof target.getBoundingClientRect !== 'function') {
+      clearOnboardingTimers();
+      removeOnboardingLayerImmediate();
+      return;
+    }
+    onboardingTargetEl = target;
+    const rect = target.getBoundingClientRect();
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const pad = 4;
+    const ringLeft = Math.max(4, Math.round(rect.left - pad));
+    const ringTop = Math.max(4, Math.round(rect.top - pad));
+    const ringW = Math.max(24, Math.round(rect.width + pad * 2));
+    const ringH = Math.max(20, Math.round(rect.height + pad * 2));
+
+    const ringEl = layer.querySelector('.gn-onb-spotlight-ring');
+    if (ringEl) {
+      ringEl.style.left = `${ringLeft}px`;
+      ringEl.style.top = `${ringTop}px`;
+      ringEl.style.width = `${ringW}px`;
+      ringEl.style.height = `${ringH}px`;
+    }
+
+    const cardEl = layer.querySelector('.gn-onb-card');
+    let placedCardTop = null;
+    let placedCardH = 0;
+    if (cardEl) {
+      const cardW = Math.min(272, Math.max(180, vw - 24));
+      const cardH = cardEl.offsetHeight || 104;
+      const belowTop = ringTop + ringH + 10;
+      const aboveTop = ringTop - cardH - 10;
+      const cardTop = belowTop + cardH <= vh - 12
+        ? belowTop
+        : Math.max(12, aboveTop >= 12 ? aboveTop : vh - cardH - 12);
+      const cardLeft = Math.max(12, Math.min(vw - cardW - 12, ringLeft));
+      cardEl.style.left = `${Math.round(cardLeft)}px`;
+      cardEl.style.top = `${Math.round(cardTop)}px`;
+      placedCardTop = Math.round(cardTop);
+      placedCardH = cardH;
+    }
+
+    const hintEl = layer.querySelector('.gn-onb-hint');
+    if (hintEl) {
+      const hintW = hintEl.offsetWidth || 140;
+      const hintH = hintEl.offsetHeight || 30;
+      const preferTop = ringTop - hintH - 8;
+      const cardBelowTarget = placedCardTop !== null && placedCardTop >= ringTop;
+      const cardAboveTarget = placedCardTop !== null && placedCardTop < ringTop;
+      let hintTop;
+      if (preferTop >= 12 && !cardAboveTarget) {
+        hintTop = preferTop;
+      } else if (cardBelowTarget) {
+        hintTop = Math.min(vh - hintH - 12, placedCardTop + placedCardH + 8);
+      } else if (ringTop + ringH + 8 + hintH <= vh - 12) {
+        hintTop = ringTop + ringH + 8;
+      } else if (cardAboveTarget) {
+        hintTop = Math.max(12, placedCardTop - hintH - 8);
+      } else {
+        hintTop = Math.min(vh - hintH - 12, ringTop + ringH + 8);
+      }
+      const hintLeft = Math.max(12, Math.min(vw - hintW - 12, ringLeft + ringW / 2 - hintW / 2));
+      hintEl.style.left = `${Math.round(hintLeft)}px`;
+      hintEl.style.top = `${Math.round(hintTop)}px`;
+    }
+  }
+
+  function scheduleOnboardingReposition() {
+    if (onboardingRepositionRaf) return;
+    if (typeof requestAnimationFrame === 'function') {
+      onboardingRepositionRaf = requestAnimationFrame(() => {
+        onboardingRepositionRaf = null;
+        positionOnboardingElements();
+      });
+    } else {
+      positionOnboardingElements();
+    }
+  }
+
+  function scheduleOnboardingIdleHint() {
+    if (onboardingIdleTimer) {
+      clearTimeout(onboardingIdleTimer);
+      onboardingIdleTimer = null;
+    }
+    if (!state.open) return;
+    const snap = onboardingFsm.getState();
+    if (snap.state !== 'SPOTLIGHT') return;
+    const idleMs = Number(onboardingCfg.contextualIdleMs) > 0 ? Number(onboardingCfg.contextualIdleMs) : 5000;
+    onboardingIdleTimer = setTimeout(() => {
+      onboardingIdleTimer = null;
+      if (!state.open) return;
+      onboardingFsm.triggerContextualHint();
+    }, idleMs);
+  }
+
+  function hideContextualHintSmoothly() {
+    if (onboardingHintAutoTimer) {
+      clearTimeout(onboardingHintAutoTimer);
+      onboardingHintAutoTimer = null;
+    }
+    if (typeof document === 'undefined') return;
+    const hintEl = document.querySelector('#gn-ws-onboarding-layer .gn-onb-hint');
+    if (!hintEl) return;
+    if (isReducedMotionPreferred()) {
+      hintEl.remove();
+      return;
+    }
+    if (hintEl.classList.contains('is-exiting')) return;
+    hintEl.classList.add('is-exiting');
+    if (onboardingHintExitTimer) clearTimeout(onboardingHintExitTimer);
+    onboardingHintExitTimer = setTimeout(() => {
+      onboardingHintExitTimer = null;
+      if (hintEl.parentNode) hintEl.remove();
+    }, 200);
+  }
+
+  function handleOnboardingUserActivity(ev) {
+    const snap = onboardingFsm.getState();
+    if (!snap.spotlightVisible) return;
+    if (ev && (ev.type === 'scroll' || ev.type === 'wheel')) {
+      scheduleOnboardingReposition();
+    }
+    if (snap.state === 'CONTEXTUAL_HINT') {
+      onboardingFsm.dismissHint();
+      return;
+    }
+    if (snap.state === 'SPOTLIGHT') {
+      scheduleOnboardingIdleHint();
+    }
+  }
+
+  function handleOnboardingResize() {
+    scheduleOnboardingReposition();
+  }
+
+  function bindOnboardingListeners() {
+    if (onboardingListenersBound || typeof window === 'undefined' || typeof document === 'undefined') return;
+    const rootEl = document.getElementById('gn-theme-workshop');
+    if (!rootEl) return;
+    onboardingListenersBound = true;
+    onboardingRootListenersTarget = rootEl;
+    rootEl.addEventListener('pointerdown', handleOnboardingUserActivity, true);
+    rootEl.addEventListener('wheel', handleOnboardingUserActivity, { passive: true });
+    rootEl.addEventListener('scroll', handleOnboardingUserActivity, { passive: true });
+    rootEl.addEventListener('keydown', handleOnboardingUserActivity, true);
+    rootEl.addEventListener('input', handleOnboardingUserActivity, true);
+    rootEl.addEventListener('touchstart', handleOnboardingUserActivity, { passive: true });
+    window.addEventListener('resize', handleOnboardingResize);
+  }
+
+  function unbindOnboardingListeners() {
+    if (!onboardingListenersBound) return;
+    onboardingListenersBound = false;
+    if (onboardingRootListenersTarget) {
+      onboardingRootListenersTarget.removeEventListener('pointerdown', handleOnboardingUserActivity, true);
+      onboardingRootListenersTarget.removeEventListener('wheel', handleOnboardingUserActivity);
+      onboardingRootListenersTarget.removeEventListener('scroll', handleOnboardingUserActivity);
+      onboardingRootListenersTarget.removeEventListener('keydown', handleOnboardingUserActivity, true);
+      onboardingRootListenersTarget.removeEventListener('input', handleOnboardingUserActivity, true);
+      onboardingRootListenersTarget.removeEventListener('touchstart', handleOnboardingUserActivity);
+      onboardingRootListenersTarget = null;
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('resize', handleOnboardingResize);
+    }
+  }
+
+  function cleanupOnboardingRuntime() {
+    clearOnboardingTimers();
+    unbindOnboardingListeners();
+    removeOnboardingLayerImmediate();
+  }
+
+  function teardownOnboardingLayerSmoothly() {
+    clearOnboardingTimers();
+    unbindOnboardingListeners();
+    if (typeof document === 'undefined') return;
+    const layer = document.getElementById('gn-ws-onboarding-layer');
+    if (!layer) return;
+    if (isReducedMotionPreferred()) {
+      removeOnboardingLayerImmediate();
+      return;
+    }
+    layer.classList.remove('is-entering');
+    layer.classList.add('is-exiting');
+    onboardingOverlayExitTimer = setTimeout(() => {
+      onboardingOverlayExitTimer = null;
+      removeOnboardingLayerImmediate();
+    }, 230);
+  }
+
+  function syncOnboardingOverlay() {
+    try {
+      if (typeof document === 'undefined' || !document.body) return;
+      const snap = onboardingFsm.getState();
+      if (!state.open || !state.config || !snap.spotlightVisible) {
+        if (!state.open) {
+          cleanupOnboardingRuntime();
+        } else if (!snap.spotlightVisible) {
+          teardownOnboardingLayerSmoothly();
+        }
+        return;
+      }
+
+      const target = findOnboardingTargetEl();
+      if (!target) {
+        clearOnboardingTimers();
+        unbindOnboardingListeners();
+        removeOnboardingLayerImmediate();
+        return;
+      }
+      onboardingTargetEl = target;
+      ensureOnboardingStyleTag();
+      bindOnboardingListeners();
+
+      if (onboardingOverlayExitTimer) {
+        clearTimeout(onboardingOverlayExitTimer);
+        onboardingOverlayExitTimer = null;
+      }
+
+      let layer = document.getElementById('gn-ws-onboarding-layer');
+      if (!layer) {
+        layer = document.createElement('div');
+        layer.id = 'gn-ws-onboarding-layer';
+        layer.className = isReducedMotionPreferred() ? 'gn-onb-overlay' : 'gn-onb-overlay is-entering';
+        layer.setAttribute('data-gk-overlay', 'onboarding');
+        layer.innerHTML = `
+          <div class="gn-onb-spotlight-ring" aria-hidden="true"></div>
+          <button type="button" class="gn-onb-skip-btn" data-ws-onb-skip="1">跳过引导</button>
+          <div class="gn-onb-card" role="dialog" aria-label="主题工坊快速引导">
+            <div class="gn-onb-card-title">✦ ${escWorkshopHtml(snap.currentStep?.title || '一键预设 / 控件商店')}</div>
+            <div class="gn-onb-card-desc">点此即可一键应用预设皮肤，或前往控件商店自由切换各处组件。</div>
+            <div class="gn-onb-card-actions">
+              <button type="button" class="gn-onb-done-btn" data-ws-onb-done="1">知道了</button>
+            </div>
+          </div>
+        `;
+        layer.addEventListener('click', (ev) => {
+          if (ev.target?.closest?.('[data-ws-onb-skip="1"]')) {
+            ev.preventDefault();
+            onboardingFsm.skip();
+            return;
+          }
+          if (ev.target?.closest?.('[data-ws-onb-done="1"]')) {
+            ev.preventDefault();
+            onboardingFsm.complete();
+          }
+        });
+        document.body.appendChild(layer);
+        if (layer.classList.contains('is-entering')) {
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => layer.classList.remove('is-entering'));
+          } else {
+            layer.classList.remove('is-entering');
+          }
+        }
+      }
+
+      if (snap.hintVisible) {
+        if (onboardingHintExitTimer) {
+          clearTimeout(onboardingHintExitTimer);
+          onboardingHintExitTimer = null;
+        }
+        let hintEl = layer.querySelector('.gn-onb-hint');
+        if (!hintEl) {
+          hintEl = document.createElement('div');
+          hintEl.className = isReducedMotionPreferred() ? 'gn-onb-hint' : 'gn-onb-hint is-entering';
+          hintEl.setAttribute('role', 'status');
+          hintEl.textContent = snap.currentStep?.hint || '点此一键套用预设';
+          layer.appendChild(hintEl);
+          if (hintEl.classList.contains('is-entering')) {
+            if (typeof requestAnimationFrame === 'function') {
+              requestAnimationFrame(() => hintEl.classList.remove('is-entering'));
+            } else {
+              hintEl.classList.remove('is-entering');
+            }
+          }
+        }
+        if (onboardingHintAutoTimer) clearTimeout(onboardingHintAutoTimer);
+        onboardingHintAutoTimer = setTimeout(() => {
+          onboardingHintAutoTimer = null;
+          onboardingFsm.dismissHint();
+        }, 6000);
+      } else {
+        hideContextualHintSmoothly();
+        scheduleOnboardingIdleHint();
+      }
+
+      positionOnboardingElements();
+    } catch (err) {
+      onboardingFsm.recover(err);
+      cleanupOnboardingRuntime();
+    }
+  }
+
+  onboardingFsm.subscribe(() => {
+    syncOnboardingOverlay();
+  });
+
+  function isReducedMotionPreferred() {
+    try {
+      if (typeof document !== 'undefined' && document.documentElement?.getAttribute('data-gk-motion') === 'off') return true;
+      return Boolean(typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+    } catch {
+      return false;
+    }
+  }
+
+  function isFocusableVisible(el) {
+    if (!el || el.disabled || el.hasAttribute?.('hidden')) return false;
+    if (el.closest?.('.gn-ws-collapse-panel:not(.is-open)')) return false;
+    try {
+      const cs = typeof window !== 'undefined' ? window.getComputedStyle?.(el) : null;
+      if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+      if (typeof el.getClientRects === 'function' && typeof el.offsetWidth === 'number') {
+        if (el.offsetWidth === 0 && el.offsetHeight === 0 && el.getClientRects().length === 0) return false;
+      }
+    } catch {}
+    return true;
+  }
+
+  function getFocusableElements(container) {
+    if (!container || typeof container.querySelectorAll !== 'function') return [];
+    const selector = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+    return Array.from(container.querySelectorAll(selector)).filter(isFocusableVisible);
+  }
+
+  function captureFocusBeforeOpen() {
+    if (typeof document === 'undefined') return;
+    const active = document.activeElement;
+    const rootEl = document.getElementById('gn-theme-workshop');
+    if (active && (!rootEl || !rootEl.contains(active))) {
+      lastFocusedElement = active;
+    }
+  }
+
+  function moveFocusIntoWorkshop() {
+    const rootEl = document.getElementById('gn-theme-workshop');
+    if (!rootEl || rootEl.classList.contains('hidden')) return;
+    if (typeof document !== 'undefined' && document.activeElement && document.activeElement !== rootEl && rootEl.contains(document.activeElement)) return;
+    const focusables = getFocusableElements(rootEl);
+    const target = focusables[0] || rootEl;
+    try { target?.focus?.({ preventScroll: true }); } catch {}
+  }
+
+  function restoreFocus() {
+    const target = lastFocusedElement;
+    lastFocusedElement = null;
+    if (target && target.isConnected && typeof target.focus === 'function') {
+      try { target.focus({ preventScroll: true }); } catch {}
+    }
+  }
+
+  function trapFocus(ev) {
+    if (!state.open || ev.key !== 'Tab') return;
+    const rootEl = document.getElementById('gn-theme-workshop');
+    if (!rootEl || rootEl.classList.contains('hidden')) return;
+    const onbLayer = typeof document !== 'undefined' ? document.getElementById('gn-ws-onboarding-layer') : null;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const inDialog = Boolean(active && (rootEl.contains(active) || onbLayer?.contains(active)));
+    const isModalMode = isEmbedWorkshop || rootEl.getAttribute('aria-modal') === 'true' || rootEl.classList.contains('is-modal');
+    if (!inDialog && !isModalMode) return;
+    const focusables = [
+      ...getFocusableElements(rootEl),
+      ...(onbLayer ? getFocusableElements(onbLayer) : []),
+    ];
+    if (!focusables.length) {
+      ev.preventDefault();
+      try { rootEl.focus({ preventScroll: true }); } catch {}
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (ev.shiftKey) {
+      if (!inDialog || active === first || active === rootEl) {
+        ev.preventDefault();
+        try { last.focus({ preventScroll: true }); } catch {}
+      }
+    } else if (!inDialog || active === last) {
+      ev.preventDefault();
+      try { first.focus({ preventScroll: true }); } catch {}
+    }
+  }
+
+  function lockBackgroundScroll() {
+    if (isEmbedWorkshop || bodyScrollLocked || typeof window === 'undefined' || typeof document === 'undefined' || !document.body) return;
+    savedScrollY = window.scrollY || window.pageYOffset || document.documentElement?.scrollTop || 0;
+    bodyScrollLocked = true;
+    document.body.classList.add('gn-ws-scroll-locked');
+    document.body.style.top = `-${savedScrollY}px`;
+    document.body.style.position = 'fixed';
+    document.body.style.width = '100%';
+  }
+
+  function unlockBackgroundScroll() {
+    if (!bodyScrollLocked || typeof document === 'undefined' || !document.body) return;
+    const prevY = Number(savedScrollY) || 0;
+    bodyScrollLocked = false;
+    savedScrollY = null;
+    document.body.classList.remove('gn-ws-scroll-locked');
+    document.body.style.top = '';
+    document.body.style.position = '';
+    document.body.style.width = '';
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      try { window.scrollTo(0, prevY); } catch {}
+    }
+  }
+
+  function wrapCollapsibleCard(groupId, titleHtml, bodyHtml, extraClass = '') {
+    const isCollapsed = Boolean(state.collapsedGroups?.[groupId]);
+    const panelId = `gn-ws-grp-${groupId}`;
+    return `
+      <div class="gn-ws-card ${isCollapsed ? 'is-collapsed' : ''} ${extraClass}" data-ws-group="${escWorkshopHtml(groupId)}">
+        <div class="gn-ws-card-title gn-ws-collapse-head">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;flex:1;min-width:0;">${titleHtml}</div>
+          <button type="button" class="gn-ws-collapse-btn" data-ws-collapse-toggle="${escWorkshopHtml(groupId)}" aria-expanded="${isCollapsed ? 'false' : 'true'}" aria-controls="${panelId}" title="${isCollapsed ? '展开此配置区块' : '折叠此配置区块'}">
+            <span class="gn-ws-collapse-chevron" aria-hidden="true">▾</span>
+          </button>
+        </div>
+        <div id="${panelId}" class="gn-ws-collapse-panel ${isCollapsed ? '' : 'is-open'}" aria-hidden="${isCollapsed ? 'true' : 'false'}">
+          <div class="gn-ws-collapse-inner">
+            ${bodyHtml}
+          </div>
+        </div>
+      </div>
+    `;
+  }
 
   function clearPendingConfirm(shouldRender = false) {
     if (confirmResetTimer) {
@@ -118,6 +1348,28 @@ export function createThemeWorkshopController(deps) {
   }
 
   const OFFICIAL_EXPECTED_RENDERERS = {
+    'official-ms-character-roster': 'character-roster',
+    'official-ms-element-matrix': 'element-matrix',
+    'official-ms-galaxy-map': 'galaxy-map',
+    'official-ms-prism-fan': 'prism-fan',
+    'official-ms-celestial-arc': 'celestial-arc',
+    'official-ms-constellation-tree': 'constellation-tree',
+    'official-ms-floating-silk': 'floating-silk',
+    'official-ms-orbital-halo': 'orbital-halo',
+    'official-ms-aurora-stream': 'aurora-stream',
+    'official-rc-constellation': 'constellation',
+    'official-rc-astrolabe-arc': 'astrolabe-arc',
+    'official-rc-gravity-core': 'gravity-core',
+    'official-rc-crystal-array': 'crystal-array',
+    'official-nav-prism-capsule': 'prism-capsule',
+    'official-nav-subtle-tint': 'subtle-tint',
+    'official-nav-minimal-line': 'minimal-line',
+    'official-tc-astral-ribbon': 'astral-ribbon',
+    'official-tc-crystal-vault': 'crystal-vault',
+    'official-tc-terminal-log': 'terminal-log',
+    'official-he-cat-crystal': 'cat-crystal',
+    'official-he-orbital-halo': 'orbital-halo',
+    'official-he-minimal-crest': 'minimal-crest',
     'official-dock-classic': 'classic-dock',
     'official-dock-mini-cat': 'mini-cat',
     'official-cc-micro-crystal': 'micro-crystal',
@@ -135,27 +1387,96 @@ export function createThemeWorkshopController(deps) {
     'official-vp-full-cast': 'full-cast',
     'official-vp-interactive-only': 'interactive-only',
     'official-vp-subtitle-only': 'subtitle-only',
+    'official-td-holo-cone': 'holo-cone',
+    'official-td-holo-prism': 'holo-prism',
+    'official-td-holo-nebula': 'holo-nebula',
+    'official-td-archive-console': 'archive-console',
+    'official-td-astral-orrery': 'holo-cone',
+    'official-td-neko-bridge': 'holo-prism',
+    'official-td-chronograph-hud': 'holo-nebula',
+    'official-skin-default': 'default',
+    'official-skin-crown': 'crown',
+    'official-skin-pajama': 'pajama',
+    'official-skin-ultimate': 'ultimate',
+    'official-skin-custom': 'custom-skin',
+    'official-wp-starry': 'builtin-starry',
+    'official-wp-aurora': 'builtin-aurora',
+    'official-wp-night-nest': 'builtin-night-nest',
+    'official-wp-five-rings': 'builtin-five-rings',
+    'official-wp-midnight-lamp': 'builtin-midnight-lamp',
+    'official-wp-rose-gold': 'builtin-rose-gold',
+    'official-wp-custom': 'custom-media',
+    'official-at-neon-cream': 'neon-cream',
+    'official-at-star-twilight': 'star-twilight',
+    'official-at-amber-stage': 'amber-stage',
+    'official-at-berry-milk': 'berry-milk',
+    'official-at-red-alert': 'red-alert',
+    'official-at-cyber-cyan': 'cyber-cyan',
+  };
+
+  const TELEMETRY_DECK_LEGACY_PACK_ALIAS = {
+    'official-td-astral-orrery': 'official-td-holo-cone',
+    'astral-orrery': 'official-td-holo-cone',
+    'holo-cone': 'official-td-holo-cone',
+    'official-td-neko-bridge': 'official-td-holo-prism',
+    'neko-bridge': 'official-td-holo-prism',
+    'holo-prism': 'official-td-holo-prism',
+    'official-td-chronograph-hud': 'official-td-holo-nebula',
+    'chronograph-hud': 'official-td-holo-nebula',
+    'holo-nebula': 'official-td-holo-nebula',
+    'archive-console': 'official-td-archive-console',
   };
 
   const TYPO_STORAGE_KEY = 'gemineko_typography_v1';
   const SPRITE_Q_KEY = 'gemineko_sprite_quality_v1';
   const DOCK_STORAGE_KEY = 'gemineko_dock_prefs_v1';
 
-  function normDockPrefs(val, base) {
-    const d = val && typeof val === 'object' ? val : {};
-    const b = base && typeof base === 'object' ? base : { side: 'left', catSize: 100, badgeScale: 120, sidecarAvatarSize: 64 };
+  function normDockPos(rawPos) {
+    if (!rawPos || typeof rawPos !== 'object' || Array.isArray(rawPos)) return null;
+    const anchor = rawPos.anchor === 'composer'
+      ? 'composer'
+      : (rawPos.anchor === 'viewport' ? 'viewport' : 'default');
+    if (anchor === 'default') return null;
     const clampInt = (v, min, max, fb) => {
       const n = Number(v);
-      return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fb;
+      if (!Number.isFinite(n)) return fb;
+      const r = Math.min(max, Math.max(min, Math.round(n)));
+      return r === 0 ? 0 : r;
+    };
+    return {
+      anchor,
+      offsetX: clampInt(rawPos.offsetX, -4000, 4000, 0),
+      offsetY: clampInt(rawPos.offsetY, -4000, 4000, 0),
+      edgeX: rawPos.edgeX === 'right' ? 'right' : 'left',
+      edgeY: rawPos.edgeY === 'top' ? 'top' : 'bottom',
+      marginX: clampInt(rawPos.marginX, 0, 4000, 0),
+      marginY: clampInt(rawPos.marginY, 0, 4000, 0),
+    };
+  }
+
+  function normDockPrefs(val, base) {
+    const d = val && typeof val === 'object' ? val : {};
+    const b = base && typeof base === 'object'
+      ? base
+      : { side: 'left', catSize: 100, badgeScale: 120, sidecarAvatarSize: 64, locked: false, position: null };
+    const clampInt = (v, min, max, fb) => {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return fb;
+      const r = Math.min(max, Math.max(min, Math.round(n)));
+      return r === 0 ? 0 : r;
     };
     const side = d.side === 'right' || d.side === 'left'
       ? d.side
       : (b.side === 'right' ? 'right' : 'left');
+    const locked = typeof d.locked === 'boolean' ? d.locked : Boolean(b.locked);
+    const position = d.position !== undefined ? normDockPos(d.position) : normDockPos(b.position);
     return {
       side,
-      catSize: clampInt(d.catSize, 52, 140, b.catSize ?? 100),
-      badgeScale: clampInt(d.badgeScale, 85, 150, b.badgeScale ?? 120),
-      sidecarAvatarSize: clampInt(d.sidecarAvatarSize, 44, 112, b.sidecarAvatarSize ?? 64),
+      catSize: clampInt(d.catSize, 52, 140, clampInt(b.catSize, 52, 140, 100)),
+      badgeScale: clampInt(d.badgeScale, 85, 150, clampInt(b.badgeScale, 85, 150, 120)),
+      sidecarAvatarSize: clampInt(d.sidecarAvatarSize, 44, 112, clampInt(b.sidecarAvatarSize, 44, 112, 64)),
+      locked,
+      position,
     };
   }
 
@@ -256,6 +1577,10 @@ export function createThemeWorkshopController(deps) {
     el = document.createElement('section');
     el.id = 'gn-theme-workshop';
     el.className = 'gn-workshop-drawer hidden';
+    el.setAttribute('role', 'dialog');
+    el.setAttribute('aria-modal', isEmbedWorkshop ? 'true' : 'false');
+    el.setAttribute('aria-label', 'Gemineko Hive 主题工坊');
+    el.setAttribute('tabindex', '-1');
     const sidecarShell = document.getElementById('gemineko-sidecar-shell');
     if (sidecarShell) {
       sidecarShell.appendChild(el);
@@ -301,14 +1626,14 @@ export function createThemeWorkshopController(deps) {
     state.loading = true;
     try {
       const suffix = forceRefresh ? '?refresh=1' : '';
-      const [cfgRes, regRes, widgetRegRes, ghRes, hostAsarRes, startupAsarRes, achRes, voiceRes] = await Promise.all([
+      const [cfgRes, regRes, widgetRegRes, ghRes, hostAsarRes, startupAsarRes, skinsRes, voiceRes] = await Promise.all([
         deps.hostApi('/api/theme/config'),
         deps.hostApi(`/api/store/registry${suffix}`),
         deps.hostApi(`/api/widgets/registry${suffix}`).catch(() => null),
         deps.hostApi(`/api/github/status${suffix}`),
         deps.hostApi('/api/host-asar/status').catch(() => null),
         deps.hostApi('/api/startup-asar/status').catch(() => null),
-        deps.hostApi('/api/achievements').catch(() => null),
+        deps.hostApi('/api/skins/status').catch(() => null),
         deps.hostApi('/api/voice/status').catch(() => null),
       ]);
       if (cfgRes?.ok) {
@@ -320,7 +1645,7 @@ export function createThemeWorkshopController(deps) {
         if (typeof cfgRes.backendStale === 'boolean') state.backendStale = cfgRes.backendStale;
         notifyHostTheme(state.config, cfgRes.hostScheme);
       }
-      if (achRes?.ok) state.achievementsData = achRes;
+      if (skinsRes?.ok && skinsRes.skins) state.skinsStatus = skinsRes.skins;
       if (voiceRes?.ok) state.voiceStatus = voiceRes;
       if (regRes?.ok) {
         state.registry = Array.isArray(regRes.registry) ? regRes.registry : [];
@@ -810,6 +2135,51 @@ export function createThemeWorkshopController(deps) {
     });
   }
 
+  async function pickCustomSkin(mode = 'file') {
+    await withActionLock('替换角色立绘', async () => {
+      showWorkshopToast(mode === 'dir' ? '正在打开本机立绘目录选择器...' : '正在打开本机立绘图片选择器...');
+      try {
+        const res = await deps.hostApi('/api/skins/pick', {
+          method: 'POST',
+          body: JSON.stringify({ mode }),
+        });
+        if (res?.ok && res.config) {
+          state.config = withLocalTypo(res.config);
+          notifyHostTheme(state.config);
+        }
+        if (res?.ok && !res.canceled) {
+          showWorkshopToast(mode === 'dir' ? '📁 已挂载自定义立绘目录并生效！' : '🖼️ 已挂载自定义立绘图片并生效！');
+        } else if (res?.error) {
+          showWorkshopToast(res.error, true);
+        } else {
+          showWorkshopToast('已取消选择自定义立绘');
+        }
+      } catch {
+        showWorkshopToast('选择自定义立绘失败，请检查权限与文件格式', true);
+      }
+    });
+  }
+
+  async function resetCustomSkin() {
+    await withActionLock('恢复默认立绘', async () => {
+      try {
+        const res = await deps.hostApi('/api/skins/pick', {
+          method: 'POST',
+          body: JSON.stringify({ reset: true }),
+        });
+        if (res?.ok && res.config) {
+          state.config = withLocalTypo(res.config);
+          notifyHostTheme(state.config);
+          showWorkshopToast('↺ 已清除自定义立绘并恢复官方原版立绘');
+        } else {
+          showWorkshopToast(res?.error || '恢复默认立绘失败', true);
+        }
+      } catch {
+        showWorkshopToast('恢复默认立绘失败', true);
+      }
+    });
+  }
+
   function renderPreviewMini(t) {
     const sw = Array.isArray(t.swatches) && t.swatches.length ? t.swatches : ['#FFFFFF', '#6366F1', '#EC4899', '#38BDF8'];
     const isDark = t.scheme === 'dark' || t.basePreset === 'carbon-obsidian' || t.basePreset === 'starry-nest';
@@ -955,7 +2325,12 @@ export function createThemeWorkshopController(deps) {
         const label = packId === 'native' ? '原版原生' : (packMeta?.name || packId);
         showWorkshopToast(`🧩 槽位「${slotMeta?.label || slot}」已热切换为：${label}`);
       } catch {
-        showWorkshopToast('切换控件失败：无法连接 Sidecar', true);
+        showWorkshopToast(
+          state.sidecarRestarting
+            ? '♻️ 后台 Sidecar 正在恢复连接，请 2 秒后再试'
+            : '切换控件失败：无法连接 Sidecar（若刚更新过插件，请稍候 2 秒重试或重新开关插件）',
+          true,
+        );
       }
     });
   }
@@ -1188,6 +2563,22 @@ export function createThemeWorkshopController(deps) {
       scene = `<rect x="16" y="14" width="208" height="58" rx="12" fill="${surf}" stroke="${c1}" stroke-opacity="0.5"/><circle cx="52" cy="43" r="16" fill="${c1}" fill-opacity="0.18" stroke="${c1}"/><text x="52" y="47" text-anchor="middle" font-size="14">🔔</text><path d="M84 43 Q96 30 108 43 T132 43" fill="none" stroke="url(#${gid}g)" stroke-width="2.2" stroke-linecap="round"/><rect x="144" y="26" width="68" height="15" rx="7.5" fill="${c2}" fill-opacity="0.20" stroke="${c2}"/><text x="178" y="36" text-anchor="middle" font-size="7.5" font-weight="700" fill="${ink}">仅主动互动</text><rect x="144" y="46" width="68" height="14" rx="7" fill="${surfSoft}" stroke="${strokeSub}"/><text x="178" y="56" text-anchor="middle" font-size="7" fill="${inkSub}">零被动打扰</text>`;
     } else if (renderer === 'subtitle-only' || slot === 'voice-pack') {
       scene = `<rect x="16" y="14" width="208" height="58" rx="12" fill="${surf}" stroke="${c2}" stroke-opacity="0.45"/><circle cx="48" cy="43" r="14" fill="${surfSoft}" stroke="${c2}" stroke-opacity="0.55"/><line x1="39" y1="34" x2="57" y2="52" stroke="#EF4444" stroke-width="2" stroke-linecap="round"/><rect x="74" y="24" width="136" height="18" rx="9" fill="${c2}" fill-opacity="0.14" stroke="${c2}" stroke-opacity="0.65"/><text x="142" y="36" text-anchor="middle" font-size="8" font-weight="700" fill="${ink}">“主人，任务顺利搞定喵~”</text><rect x="90" y="47" width="104" height="14" rx="7" fill="${surfSoft}" stroke="${strokeSub}"/><text x="142" y="57" text-anchor="middle" font-size="7" fill="${inkSub}">0 声音 · 仅双语字幕</text>`;
+    } else if (renderer === 'holo-cone' || renderer === 'astral-orrery') {
+      scene = `<polygon points="108,76 132,76 196,10 44,10" fill="url(#${gid}g)" opacity="0.16"/><line x1="112" y1="76" x2="54" y2="12" stroke="${c1}" stroke-opacity="0.45" stroke-width="1"/><line x1="128" y1="76" x2="186" y2="12" stroke="${c2}" stroke-opacity="0.45" stroke-width="1"/><polygon points="104,76 120,71 136,76 120,81" fill="url(#${gid}g)" stroke="#FFFFFF" stroke-width="0.7" opacity="0.95"/><ellipse cx="86" cy="40" rx="20" ry="15" fill="none" stroke="${c1}" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="3 2.5"/><path d="M86 25 A20 15 0 1 1 68 46" fill="none" stroke="url(#${gid}g)" stroke-width="2.4" stroke-linecap="round"/><ellipse cx="86" cy="40" rx="10" ry="7.5" fill="none" stroke="${c3}" stroke-opacity="0.78" stroke-width="1.4"/><text x="86" y="42.5" text-anchor="middle" font-family="ui-monospace,monospace" font-size="6.8" font-weight="800" fill="${ink}">5H · WK</text><path d="M126 30 L176 22 M126 36 L184 36 M126 42 L168 48" stroke="url(#${gid}g)" stroke-width="2" stroke-linecap="round" opacity="0.88"/><circle cx="144" cy="56" r="1.8" fill="${c1}"/><circle cx="156" cy="53" r="2.2" fill="${c2}"/><circle cx="168" cy="57" r="1.6" fill="${c3}"/><text x="155" y="67" text-anchor="middle" font-size="6.5" font-weight="700" fill="${inkSub}">△ 光锥视差投影</text>`;
+    } else if (renderer === 'holo-prism' || renderer === 'neko-bridge') {
+      scene = `<ellipse cx="120" cy="70" rx="34" ry="5.5" fill="url(#${gid}g)" opacity="0.22" stroke="${c1}" stroke-opacity="0.48" stroke-width="0.9"/><polygon points="120,10 82,48 120,62" fill="${c1}" fill-opacity="0.18" stroke="${c1}" stroke-width="1.3"/><polygon points="120,10 158,48 120,62" fill="${c2}" fill-opacity="0.20" stroke="${c2}" stroke-width="1.3"/><polygon points="82,48 120,36 158,48 120,62" fill="none" stroke="${c3}" stroke-opacity="0.72" stroke-width="1" stroke-dasharray="2.5 2"/><line x1="120" y1="10" x2="120" y2="62" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="1"/><circle cx="52" cy="34" r="11" fill="none" stroke="${c1}" stroke-opacity="0.48" stroke-width="1.4" stroke-dasharray="3 2"/><circle cx="52" cy="34" r="5" fill="${c3}" opacity="0.85"/><line x1="172" y1="24" x2="206" y2="24" stroke="#38BDF8" stroke-width="2" stroke-linecap="round"/><line x1="176" y1="33" x2="212" y2="33" stroke="#A78BFA" stroke-width="2" stroke-linecap="round"/><line x1="174" y1="42" x2="200" y2="42" stroke="#F472B6" stroke-width="2" stroke-linecap="round"/><circle cx="105" cy="79" r="2" fill="${c1}"/><circle cx="115" cy="79" r="2.6" fill="#FFFFFF" stroke="${c2}" stroke-width="0.9"/><circle cx="125" cy="79" r="2" fill="${c3}"/><circle cx="135" cy="79" r="2" fill="${c2}"/>`;
+    } else if (renderer === 'holo-nebula' || renderer === 'chronograph-hud') {
+      scene = `<circle cx="120" cy="43" r="23" fill="none" stroke="${c1}" stroke-opacity="0.32" stroke-width="1.2" stroke-dasharray="3 3"/><path d="M120 20 A23 23 0 1 1 100 55" fill="none" stroke="url(#${gid}g)" stroke-width="2.6" stroke-linecap="round"/><circle cx="120" cy="43" r="14" fill="none" stroke="${c3}" stroke-opacity="0.75" stroke-width="1.4"/><text x="120" y="46" text-anchor="middle" font-family="ui-monospace,monospace" font-size="7.2" font-weight="800" fill="${ink}">88%</text><path d="M24 38 L58 26 M24 43 L62 43 M24 48 L56 58" stroke="url(#${gid}g)" stroke-width="1.8" stroke-linecap="round" opacity="0.85"/><circle cx="34" cy="24" r="2" fill="${c1}"/><circle cx="48" cy="60" r="2.2" fill="${c2}"/><circle cx="168" cy="24" r="2.4" fill="${c1}"/><circle cx="184" cy="30" r="3" fill="${c2}"/><circle cx="176" cy="48" r="2.2" fill="${c3}"/><circle cx="198" cy="40" r="2.5" fill="${c1}"/><circle cx="192" cy="58" r="2" fill="${c3}"/><polyline points="184,30 198,17 224,17" fill="none" stroke="${c2}" stroke-width="1" stroke-opacity="0.85"/><text x="211" y="14.5" text-anchor="middle" font-family="ui-monospace,monospace" font-size="6.5" font-weight="700" fill="${ink}">42.8K</text><text x="120" y="76" text-anchor="middle" font-size="6.5" font-weight="700" fill="${inkSub}">✦ 无框星云激光场</text>`;
+    } else if (renderer === 'archive-console' || slot === 'telemetry-deck') {
+      scene = `<polygon points="36,30 48,42 36,54 24,42" fill="url(#${gid}g)" fill-opacity="0.28" stroke="${c1}" stroke-width="1.4"/><circle cx="36" cy="42" r="3.5" fill="#FFFFFF" stroke="${c2}" stroke-width="0.9"/><text x="58" y="45" font-size="7.5" font-weight="800" fill="${ink}">档案馆↗</text><line x1="36" y1="58" x2="36" y2="20" stroke="${c1}" stroke-opacity="0.32" stroke-dasharray="2 2"/><polyline points="104,42 124,33 144,37 166,22 188,27 216,16" fill="none" stroke="url(#${gid}g)" stroke-width="1.9" stroke-linecap="round"/><g opacity="0.9"><circle cx="108" cy="54" r="2.2" fill="${c1}"/><circle cx="120" cy="54" r="2.6" fill="${c2}"/><circle cx="132" cy="54" r="2" fill="${inkFade}"/><circle cx="144" cy="54" r="3" fill="${c3}"/><circle cx="156" cy="54" r="2.4" fill="${c1}"/><circle cx="108" cy="64" r="2.4" fill="${c2}"/><circle cx="120" cy="64" r="3" fill="#FBBF24"/><circle cx="132" cy="64" r="2.2" fill="${c1}"/><circle cx="144" cy="64" r="2" fill="${inkFade}"/><circle cx="156" cy="64" r="2.6" fill="${c3}"/></g><text x="194" y="61" text-anchor="middle" font-size="6.8" font-weight="700" fill="${inkSub}">30d+星海</text>`;
+    } else if (renderer === 'custom-skin' || renderer === 'builtin-skin' || renderer === 'custom-local-skin' || slot === 'character-skin') {
+      const isCustomSkin = renderer === 'custom-skin' || renderer === 'custom-local-skin';
+      scene = `<rect x="20" y="12" width="200" height="62" rx="12" fill="url(#${gid}g)" fill-opacity="0.16" stroke="${c1}" stroke-opacity="0.55"/><circle cx="72" cy="43" r="18" fill="url(#${gid}g)" fill-opacity="0.88" stroke="#FFFFFF" stroke-width="1.2"/><path d="M58 31 L62 18 L70 27 M86 31 L82 18 L74 27" fill="${c2}" stroke="#FFFFFF" stroke-width="1"/><circle cx="67" cy="42" r="2" fill="#0F172A"/><circle cx="77" cy="42" r="2" fill="#0F172A"/><rect x="102" y="25" width="96" height="8" rx="4" fill="${ink}" opacity="0.88"/><rect x="102" y="38" width="70" height="5" rx="2.5" fill="${c2}" opacity="0.82"/><rect x="102" y="48" width="84" height="5" rx="2.5" fill="${c3}" opacity="0.72"/><text x="150" y="65" text-anchor="middle" font-size="7" font-weight="700" fill="${inkSub}">${isCustomSkin ? '📁 本机目录 / 单图替换' : '👗 5 角色换装套组'}</text>`;
+    } else if (renderer === 'custom-media' || renderer === 'builtin-wallpaper' || renderer === 'url-wallpaper' || renderer === 'custom-local-wallpaper' || slot === 'stage-wallpaper') {
+      const isCustomWp = renderer === 'custom-media' || renderer === 'custom-local-wallpaper';
+      scene = `<rect x="18" y="12" width="204" height="62" rx="10" fill="url(#${gid}g)" fill-opacity="0.28" stroke="${c2}" stroke-opacity="0.65"/><circle cx="58" cy="30" r="9" fill="${c3}" opacity="0.9"/><path d="M22 68 L74 34 L118 54 L162 28 L218 68 Z" fill="url(#${gid}g)" fill-opacity="0.62"/><rect x="148" y="18" width="64" height="14" rx="7" fill="${surf}" stroke="${c1}" stroke-opacity="0.6"/><text x="180" y="28" text-anchor="middle" font-size="7" font-weight="700" fill="${ink}">${isCustomWp ? '本机壁纸' : '氛围背景'}</text>`;
+    } else if (renderer === 'preset-atmosphere' || slot === 'theme-atmosphere') {
+      scene = `<rect x="18" y="14" width="204" height="58" rx="12" fill="${surf}" stroke="${c1}" stroke-opacity="0.55"/><circle cx="54" cy="43" r="14" fill="${c1}"/><circle cx="94" cy="43" r="14" fill="${c2}"/><circle cx="134" cy="43" r="14" fill="${c3}"/><rect x="158" y="28" width="52" height="10" rx="5" fill="url(#${gid}g)"/><rect x="158" y="43" width="44" height="6" rx="3" fill="${ink}" opacity="0.78"/><rect x="158" y="53" width="32" height="5" rx="2.5" fill="${inkSub}" opacity="0.65"/>`;
     } else {
       scene = `<rect x="34" y="18" width="172" height="50" rx="12" fill="url(#${gid}g)" fill-opacity="0.22" stroke="${c1}" stroke-opacity="0.65"/><circle cx="62" cy="43" r="12" fill="${c2}" fill-opacity="0.82"/><rect x="84" y="34" width="96" height="6" rx="3" fill="${ink}" opacity="0.88"/><rect x="84" y="46" width="66" height="4.5" rx="2.25" fill="${c3}" opacity="0.78"/>`;
     }
@@ -1233,6 +2624,10 @@ export function createThemeWorkshopController(deps) {
     { id: 'ask-stage', label: '提问沉思舞台', icon: '❓', desc: '多选提问左侧抱臂沉思立绘与轮盘气泡' },
     { id: 'startup-stage', label: '开屏启动立绘', icon: '🌌', desc: '星穹双子星座觉醒与双子立绘开屏动画' },
     { id: 'voice-pack', label: '哈基米语音包', icon: '🎙️', desc: '5 角色语音、防打扰轻声、纯字幕与社区音频源' },
+    { id: 'telemetry-deck', label: '数据观测台', icon: '📊', desc: '全息光锥 / 棱锥 / 星云场观测台、双池配额干涉仪、18 周星海与 5 角色光谱' },
+    { id: 'character-skin', label: '角色立绘皮肤', icon: '👗', desc: '5 角色×7 动作换装皮肤套组（全套零门槛直用，支持本机目录或单张立图自由替换）' },
+    { id: 'stage-wallpaper', label: '背景壁纸', icon: '🖼️', desc: '宿主工作区背景壁纸与光影质感（原成就壁纸零门槛启用，支持本机图片/视频或 HTTPS 链接）' },
+    { id: 'theme-atmosphere', label: '专属配色氛围', icon: '🌈', desc: '6 套开放配色预设（零门槛随控件切换并支持 GWIDGET1 分享）' },
   ];
 
   function resolveWidgetStoreCatalogData() {
@@ -1318,9 +2713,13 @@ export function createThemeWorkshopController(deps) {
       `;
     }
 
-    return items.map((p) => {
+    return items.map((p, idx) => {
       const slotMeta = slotMap.get(p.slot);
-      const isCurrent = activeSlots[p.slot] === p.id;
+      const rawActiveSlotId = String(activeSlots[p.slot] || '').trim().toLowerCase();
+      const activeSlotId = p.slot === 'telemetry-deck'
+        ? (TELEMETRY_DECK_LEGACY_PACK_ALIAS[rawActiveSlotId] || rawActiveSlotId)
+        : rawActiveSlotId;
+      const isCurrent = activeSlotId === p.id;
       const isOfficial = Boolean(p.official || p.builtin);
       const isInstalledLocal = !isOfficial && Boolean(p.installed);
       const authorName = escWorkshopHtml(p.author?.name || (isOfficial ? 'AEmbers' : 'Community'));
@@ -1341,8 +2740,50 @@ export function createThemeWorkshopController(deps) {
         ? '<span style="font-size:9.5px;padding:1px 6px;border-radius:999px;background:rgba(139,92,246,0.24);color:#C4B5FD;border:1px solid rgba(167,139,250,0.45);flex-shrink:0;font-weight:700;">已挂载</span>'
         : '';
       const confirmUninst = state.confirmKey === `uninstall-widget:${p.id}`;
+      const staggerIdx = Math.min(idx, 7);
+      const skinId = p.slot === 'character-skin' ? String(p.options?.skinId || '').trim().toLowerCase() : '';
+      const isRemoteSkin = Boolean(skinId && skinId !== 'default' && skinId !== 'custom');
+      const skinInstalled = !isRemoteSkin || Boolean(state.skinsStatus?.[skinId]?.installed);
+      const isCustomSkinPack = p.id === 'official-skin-custom';
+      const isCustomWpPack = p.id === 'official-wp-custom';
+      const customSkinChosen = c.voice?.customSkinDir || c.voice?.customSkinFilePath || '';
+      const customSkinName = customSkinChosen ? String(customSkinChosen).split(/[\\/]/).pop() : '';
+      const customWpName = c.wallpaper?.filePath ? String(c.wallpaper.filePath).split(/[\\/]/).pop() : '';
+
+      let primaryBtnHtml = `
+        <button type="button" class="gn-pill ${isCurrent ? 'is-primary' : ''}" data-ws-widget-activate="${escWorkshopHtml(p.id)}" data-ws-widget-slot="${escWorkshopHtml(p.slot)}" ${pendingAttr}>
+          ${isCurrent ? '✅ 已挂载到槽位' : '✨ 启用此控件'}
+        </button>
+      `;
+      if (isRemoteSkin && !skinInstalled) {
+        const dlState = state.skinsStatus?.[skinId]?.state;
+        primaryBtnHtml = `
+          <button type="button" class="gn-pill is-primary" data-ws-dl-skin="${escWorkshopHtml(skinId)}" ${pendingAttr}>
+            ${dlState === 'downloading' ? '⬇️ 下载中...' : '⬇ 下载并穿戴'}
+          </button>
+        `;
+      }
+
+      const customToolsHtml = isCustomSkinPack
+        ? `
+          <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;align-items:center;">
+            <button type="button" class="gn-pill" data-ws-act="pick-skin-dir" title="选择含多张角色立绘的本机文件夹" ${pendingAttr}>📁 选立绘目录</button>
+            <button type="button" class="gn-pill" data-ws-act="pick-skin-file" title="选择单张 PNG/WebP/GIF 替换全部立绘" ${pendingAttr}>🖼️ 选单张贴图</button>
+            ${customSkinChosen ? `<button type="button" class="gn-pill" data-ws-act="reset-skin" ${pendingAttr}>↺ 恢复默认</button>` : ''}
+          </div>
+          <div style="font-size:10.5px;opacity:0.72;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${customSkinName ? `当前已选：${escWorkshopHtml(customSkinName)}` : '未指定路径时暂用官方默认立绘'}</div>
+        `
+        : (isCustomWpPack
+          ? `
+            <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;align-items:center;">
+              <button type="button" class="gn-pill" data-ws-act="pick-wp" title="从本机选取图片或 MP4/WebM 壁纸并立即生效" ${pendingAttr}>📁 选图片 / 视频</button>
+            </div>
+            <div style="font-size:10.5px;opacity:0.72;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${customWpName ? `当前已选：${escWorkshopHtml(customWpName)}` : '暂未选择本地壁纸文件'}</div>
+          `
+          : '');
+
       return `
-        <div class="gn-ws-card" style="display:flex;flex-direction:column;justify-content:space-between;gap:8px;${isCurrent ? 'border-color:rgba(167,139,250,0.68);box-shadow:0 0 0 1px rgba(167,139,250,0.28);' : ''}">
+        <div class="gn-ws-card" style="--gk-stagger-i:${staggerIdx};display:flex;flex-direction:column;justify-content:space-between;gap:8px;${isCurrent ? 'border-color:rgba(167,139,250,0.68);box-shadow:0 0 0 1px rgba(167,139,250,0.28);' : ''}">
           <div>
             ${renderWidgetPreviewMini(p, slotMeta, isDarkUi)}
             <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:8px;">
@@ -1358,12 +2799,11 @@ export function createThemeWorkshopController(deps) {
             </div>
             <div style="font-size:11.5px;opacity:0.74;margin-top:4px;line-height:1.45;">${escWorkshopHtml(p.description || '跨主题通用的独立单控件形态')}</div>
             <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;">${tagsHtml}</div>
+            ${customToolsHtml}
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding-top:6px;border-top:1px solid rgba(148,163,184,0.14);">
             <div style="display:flex;align-items:center;gap:4px;">
-              <button type="button" class="gn-pill ${isCurrent ? 'is-primary' : ''}" data-ws-widget-activate="${escWorkshopHtml(p.id)}" data-ws-widget-slot="${escWorkshopHtml(p.slot)}" ${pendingAttr}>
-                ${isCurrent ? '✅ 已挂载到槽位' : '✨ 启用此控件'}
-              </button>
+              ${primaryBtnHtml}
               ${isCurrent ? `<button type="button" class="gn-pill" data-ws-widget-activate="native" data-ws-widget-slot="${escWorkshopHtml(p.slot)}" title="停用当前控件并还原原生" ${pendingAttr}>↺ 停用</button>` : ''}
             </div>
             <div style="display:flex;align-items:center;gap:4px;">
@@ -1381,6 +2821,7 @@ export function createThemeWorkshopController(deps) {
     if (!root || state.tab !== 'widgets' || !state.config) return;
     const grid = root.querySelector('[data-ws-widget-grid="1"]');
     if (!grid) return;
+    grid.removeAttribute('data-ws-stagger');
     const { slots, registryList } = resolveWidgetStoreCatalogData();
     grid.innerHTML = renderWidgetStoreGridContent(state.config, slots, registryList);
     const clearSlot = root.querySelector('[data-ws-widget-search-clear="1"]');
@@ -1423,10 +2864,12 @@ export function createThemeWorkshopController(deps) {
     const curScale = Math.round(Number(c.typography?.hostFontScale) || 100);
     const curFontKey = curScale <= 96 ? 'compact' : (curScale >= 118 ? 'large' : (curScale >= 107 ? 'comfort' : 'normal'));
     const curQ = String(c.spriteQuality || readLocalSpriteQ() || '512');
-    const curDock = c.dock || readLocalDock();
+    const curDock = normDockPrefs(c.dock || readLocalDock());
     const curDockSide = curDock.side === 'right' ? 'right' : 'left';
-    const curCatSize = Math.max(52, Math.min(140, Math.round(Number(curDock.catSize) || 100)));
-    const curBadgeScale = Math.max(85, Math.min(150, Math.round(Number(curDock.badgeScale) || 120)));
+    const curCatSize = curDock.catSize;
+    const curBadgeScale = curDock.badgeScale;
+    const curDockLocked = Boolean(curDock.locked);
+    const curDockPos = curDock.position;
 
     const staleBannerHtml = state.backendStale
       ? `
@@ -1444,7 +2887,7 @@ export function createThemeWorkshopController(deps) {
       <div class="gn-ws-card" style="margin-bottom:10px;">
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
           <div>
-            <div style="font-size:13.5px;font-weight:800;">🧩 控件商店 / Widget Store（跨主题自由混搭 · ${slots.length || 13} 大交互槽位）</div>
+            <div style="font-size:13.5px;font-weight:800;">🧩 控件商店 / Widget Store（跨主题自由混搭 · ${slots.length || 17} 大交互槽位）</div>
             <div style="font-size:11.5px;opacity:0.74;margin-top:2px;">主题包管氛围与配色，控件商店按槽位独立装卸形态与交互；创作者可只写单个控件并分享 <code>GWIDGET1:</code> 口令。</div>
           </div>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -1463,7 +2906,7 @@ export function createThemeWorkshopController(deps) {
         </div>
       </div>
 
-      <div class="gn-ws-grid" data-ws-widget-grid="1" style="margin-bottom:10px;grid-template-columns:repeat(auto-fill,minmax(268px,1fr));">
+      <div class="gn-ws-grid" data-ws-widget-grid="1"${state.staggerPass ? ' data-ws-stagger="1"' : ''} style="margin-bottom:10px;grid-template-columns:repeat(auto-fill,minmax(268px,1fr));">
         ${cardsHtml}
       </div>
 
@@ -1492,7 +2935,10 @@ export function createThemeWorkshopController(deps) {
             <div style="display:flex;flex-wrap:wrap;gap:5px;">
               <button type="button" class="gn-pill ${curDockSide === 'left' ? 'is-primary' : ''}" data-ws-dock-side="left" ${pendingAttr}>⬅ 输入框左侧</button>
               <button type="button" class="gn-pill ${curDockSide === 'right' ? 'is-primary' : ''}" data-ws-dock-side="right" ${pendingAttr}>输入框右侧 ➡</button>
+              <button type="button" class="gn-pill ${curDockLocked ? 'is-primary' : ''}" data-ws-dock-lock="1" aria-pressed="${curDockLocked ? 'true' : 'false'}" ${pendingAttr}>${curDockLocked ? '🔒 锁定位置' : '🔓 已解锁'}</button>
+              <button type="button" class="gn-pill" data-ws-dock-reset="1" title="${curDockPos ? '清除自定义拖动偏移并归位到默认停靠' : '当前已处于默认停靠位置（点击可重新对齐）'}" ${pendingAttr}>↺ 归位默认</button>
             </div>
+            <div style="font-size:11px;opacity:0.68;line-height:1.35;">支持在主窗口直接拖动并自动网格吸附${curDockPos ? (curDockPos.anchor === 'viewport' ? ' · 视口自由定位' : ' · 输入框自定义偏移') : ''}</div>
             <label style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;">
               <span>小猫立绘 <strong data-ws-dock-val="catSize">${curCatSize}px</strong></span>
               <input type="range" min="52" max="140" step="4" value="${curCatSize}" data-ws-dock-range="catSize" style="flex:1;max-width:160px;" />
@@ -1548,7 +2994,7 @@ export function createThemeWorkshopController(deps) {
       : `v${escWorkshopHtml(gh.currentVersion || state.brand?.version || (typeof GEMINEKO_VERSION === 'string' ? GEMINEKO_VERSION : '0.9.5'))} · 源 ${escWorkshopHtml(state.registrySource)}`;
 
     const pendingAttr = state.actionPending ? 'disabled' : '';
-    const cardsHtml = state.registry.map((t) => {
+    const cardsHtml = state.registry.map((t, idx) => {
       const isActive = activePackId === t.id;
       const authorName = escWorkshopHtml(t.author?.name || 'Community');
       const authorUrl = t.author?.url ? escWorkshopHtml(t.author.url) : '';
@@ -1565,7 +3011,7 @@ export function createThemeWorkshopController(deps) {
         : '';
 
       return `
-        <article class="gn-store-card ${isActive ? 'is-active' : ''}">
+        <article class="gn-store-card ${isActive ? 'is-active' : ''}" style="--gk-stagger-i:${Math.min(idx, 7)};">
           ${renderPreviewMini(t)}
           <div class="gn-store-body">
             <div class="gn-store-head-row">
@@ -1607,7 +3053,7 @@ export function createThemeWorkshopController(deps) {
         </div>
       </div>
 
-      <div class="gn-store-grid">${cardsHtml || '<div class="gn-ws-sub">暂无主题条目</div>'}</div>
+      <div class="gn-store-grid"${state.staggerPass ? ' data-ws-stagger="1"' : ''}>${cardsHtml || '<div class="gn-ws-sub">暂无主题条目</div>'}</div>
 
       <section class="gn-mcp-banner" aria-label="AI 主题工坊 MCP 一键启动">
         <div class="gn-mcp-banner-copy">
@@ -1671,7 +3117,6 @@ export function createThemeWorkshopController(deps) {
   }
 
   function renderWorkshopTabHtml(c) {
-    const achUnlockedSet = new Set(Array.isArray(c.achievements?.unlocked) ? c.achievements.unlocked : (state.achievementsData?.unlocked || []));
     const presetItems = [
       { id: 'auto', name: '跟随宿主', swatches: ['#FFFFFF', '#0B0D14', '#8B5CF6', '#EC4899'], badge: '自动日夜' },
       ...Object.values(state.presets || {}),
@@ -1684,19 +3129,17 @@ export function createThemeWorkshopController(deps) {
 
     return `
       <div class="gn-ws-grid">
-        <div class="gn-ws-card">
-          <div class="gn-ws-card-title">1. 基底画布、角色母题与视觉浓度</div>
+        ${wrapCollapsibleCard('base-theme', '1. 基底画布、角色母题与视觉浓度', `
           <div class="gn-ws-presets">
             ${presetItems.map((p) => {
               const sw = p.swatches || ['#fff', '#000', '#8b5cf6', '#ec4899'];
-              const locked = Boolean(p.unlockAchievementId && !achUnlockedSet.has(p.unlockAchievementId));
               return `
-                <button type="button" class="gn-ws-preset-btn ${c.preset === p.id ? 'is-active' : ''} ${locked ? 'is-locked' : ''}" data-ws-preset="${p.id}" ${locked ? 'disabled title="解锁对应成就后开启"' : ''}>
+                <button type="button" class="gn-ws-preset-btn ${c.preset === p.id ? 'is-active' : ''}" data-ws-preset="${p.id}">
                   <div class="gn-preset-thumb" style="background:linear-gradient(135deg, ${sw[0]} 48%, ${sw[1] || sw[0]} 52%);">
                     <span class="gn-preset-dot" style="background:${sw[2] || '#8b5cf6'};"></span>
                     <span class="gn-preset-dot" style="background:${sw[3] || '#ec4899'};"></span>
                   </div>
-                  <div class="gn-ws-preset-name">${locked ? '🔒 ' : ''}${p.name}</div>
+                  <div class="gn-ws-preset-name">${p.name}</div>
                   <div class="gn-ws-preset-badge">${p.badge || ''}</div>
                 </button>
               `;
@@ -1798,7 +3241,10 @@ export function createThemeWorkshopController(deps) {
             <div class="gn-font-presets">
               <button type="button" class="gn-pill ${(c.dock?.side || 'left') === 'left' ? 'is-primary' : ''}" data-ws-dock-side="left">⬅ 输入框左侧</button>
               <button type="button" class="gn-pill ${c.dock?.side === 'right' ? 'is-primary' : ''}" data-ws-dock-side="right">输入框右侧 ➡</button>
+              <button type="button" class="gn-pill ${c.dock?.locked ? 'is-primary' : ''}" data-ws-dock-lock="1" aria-pressed="${c.dock?.locked ? 'true' : 'false'}">${c.dock?.locked ? '🔒 锁定位置' : '🔓 已解锁'}</button>
+              <button type="button" class="gn-pill" data-ws-dock-reset="1">↺ 归位默认</button>
             </div>
+            <div style="font-size:11px;opacity:0.68;line-height:1.35;">支持在主窗口直接拖动并自动网格吸附</div>
             <label class="gn-range-label">
               <span>主窗口小猫大小 <strong data-ws-dock-val="catSize">${c.dock?.catSize ?? 100}px</strong></span>
               <input type="range" min="52" max="140" step="4" value="${c.dock?.catSize ?? 100}" data-ws-dock-range="catSize" />
@@ -1812,10 +3258,9 @@ export function createThemeWorkshopController(deps) {
               <input type="range" min="44" max="112" step="4" value="${c.dock?.sidecarAvatarSize ?? 64}" data-ws-dock-range="sidecarAvatarSize" />
             </label>
           </div>
-        </div>
+        `)}
 
-        <div class="gn-ws-card">
-          <div class="gn-ws-card-title">2. 角落立绘水印与 5 角色联动彩蛋</div>
+        ${wrapCollapsibleCard('watermark-eggs', '2. 角落立绘水印与 5 角色联动彩蛋', `
           <div class="gn-ws-switches">
             ${renderSwitchRow('角落角色立绘水印', 'data-ws-wm-bool="enabled"', c.watermark?.enabled !== false)}
             ${renderSwitchRow('提问舞台抱臂思考', 'data-ws-bool="askStageEnabled"', c.askStageEnabled !== false)}
@@ -1848,10 +3293,9 @@ export function createThemeWorkshopController(deps) {
             <button type="button" class="gn-pill is-primary" data-ws-egg="hive-poke-burst">💥 捅基米窝巡游</button>
             <button type="button" class="gn-pill" data-ws-egg="stardust-rain">🐾 爪印雨 (Ctrl+Shift+P)</button>
           </div>
-        </div>
+        `)}
 
-        <div class="gn-ws-card">
-          <div class="gn-ws-card-title">3. 工作台增强与自定义壁纸</div>
+        ${wrapCollapsibleCard('workbench-wallpaper', '3. 工作台增强与自定义壁纸', `
           <div class="gn-ws-switches">
             ${renderSwitchRow('代码块吸顶折叠', 'data-ws-wb="codeBlockFold"', Boolean(c.workbench?.codeBlockFold))}
             ${renderSwitchRow('毛玻璃右键菜单', 'data-ws-wb="contextMenu"', Boolean(c.workbench?.contextMenu))}
@@ -1863,10 +3307,10 @@ export function createThemeWorkshopController(deps) {
               <option value="off" ${c.wallpaper?.mode === 'off' ? 'selected' : ''}>关闭（零占用）</option>
               <option value="builtin-starry" ${c.wallpaper?.mode === 'builtin-starry' ? 'selected' : ''}>内置星轨猫窝</option>
               <option value="builtin-aurora" ${c.wallpaper?.mode === 'builtin-aurora' ? 'selected' : ''}>内置极光雾幕</option>
-              ${Object.values(state.achievementsData?.wallpapers || {}).map((wp) => {
-                const locked = wp.unlockAchievementId && !achUnlockedSet.has(wp.unlockAchievementId);
-                return `<option value="${escWorkshopHtml(wp.id)}" ${c.wallpaper?.mode === wp.id ? 'selected' : ''} ${locked ? 'disabled' : ''}>${locked ? '🔒 ' : '🏆 '}${escWorkshopHtml(wp.name)}</option>`;
-              }).join('')}
+              <option value="builtin-night-nest" ${c.wallpaper?.mode === 'builtin-night-nest' ? 'selected' : ''}>内置星夜猫窝</option>
+              <option value="builtin-five-rings" ${c.wallpaper?.mode === 'builtin-five-rings' ? 'selected' : ''}>内置五色星环</option>
+              <option value="builtin-midnight-lamp" ${c.wallpaper?.mode === 'builtin-midnight-lamp' ? 'selected' : ''}>内置深夜台灯</option>
+              <option value="builtin-rose-gold" ${c.wallpaper?.mode === 'builtin-rose-gold' ? 'selected' : ''}>内置玫瑰星金</option>
               <option value="custom" ${c.wallpaper?.mode === 'custom' ? 'selected' : ''}>本机图片 / 视频</option>
             </select>
             <button type="button" class="gn-pill" data-ws-act="pick-wp">📁 选文件</button>
@@ -1880,10 +3324,9 @@ export function createThemeWorkshopController(deps) {
             <label class="gn-range-label">模糊 ${c.wallpaper?.blur ?? 4}px <input type="range" min="0" max="24" value="${c.wallpaper?.blur ?? 4}" data-ws-wp-range="blur" /></label>
             <label class="gn-range-label">遮罩 ${Math.round((c.wallpaper?.scrim ?? 0.35) * 100)}% <input type="range" min="0" max="85" value="${Math.round((c.wallpaper?.scrim ?? 0.35) * 100)}" data-ws-wp-range="scrim" /></label>
           </div>
-        </div>
+        `)}
 
-        <div class="gn-ws-card">
-          <div class="gn-ws-card-title">4. 内置 Antigravity 全量汉化（面向国际用户可选）</div>
+        ${wrapCollapsibleCard('i18n', '4. 内置 Antigravity 全量汉化（面向国际用户可选）', `
           <div class="gn-ws-row">
             <span>汉化模式</span>
             <select data-ws-i18n="mode">
@@ -1901,7 +3344,7 @@ export function createThemeWorkshopController(deps) {
             </select>
           </div>
           <div class="gn-ws-sub" style="margin-top:4px;">保留 Antigravity / Gemini 品牌与代码正文原样，切回「关闭」无损还原英文。</div>
-        </div>
+        `)}
 
         ${renderHostAsarCardHtml()}
 
@@ -1944,25 +3387,24 @@ export function createThemeWorkshopController(deps) {
     else if (hasUpdate) statusLine = `🚀 发现新版本 v${latestVer}（当前 v${curVer}），支持一键原地升级并完整保留你的壁纸、配置与已装皮肤`;
     else if (!canSelfUpdate) statusLine = `当前版本 v${curVer} · 检测到 Git 开发源码仓库，自动覆盖已保护性关闭`;
 
-    return `
-      <div class="gn-ws-card">
-        <div class="gn-ws-card-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span>🚀 9. 自动更新与版本推送</span>
-          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-            <button type="button" class="gn-pill" data-ws-act="check-update" ${busy ? 'disabled' : ''}>🔍 立即检查</button>
-            ${hasUpdate && canSelfUpdate ? `<button type="button" class="gn-pill is-primary" data-ws-act="self-update" ${busy ? 'disabled' : ''}>${busy ? '⏳ 更新中...' : `⚡ 一键更新到 v${latestVer}`}</button>` : ''}
-            <button type="button" class="gn-pill" data-ws-ext="${escWorkshopHtml(gh.releaseUrl || gh.releasesUrl || 'https://github.com/AEmbers/gemineko-hive/releases')}">📋 发行日志 ↗</button>
-          </div>
-        </div>
+    return wrapCollapsibleCard(
+      'auto-update',
+      `<span>🚀 9. 自动更新与版本推送</span>
+       <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+         <button type="button" class="gn-pill" data-ws-act="check-update" ${busy ? 'disabled' : ''}>🔍 立即检查</button>
+         ${hasUpdate && canSelfUpdate ? `<button type="button" class="gn-pill is-primary" data-ws-act="self-update" ${busy ? 'disabled' : ''}>${busy ? '⏳ 更新中...' : `⚡ 一键更新到 v${latestVer}`}</button>` : ''}
+         <button type="button" class="gn-pill" data-ws-ext="${escWorkshopHtml(gh.releaseUrl || gh.releasesUrl || 'https://github.com/AEmbers/gemineko-hive/releases')}">📋 发行日志 ↗</button>
+       </div>`,
+      `
         <div class="gn-ws-sub">${statusLine}</div>
-        ${busy ? `<div class="gn-egg-progress-track" style="margin:6px 0;"><div class="gn-egg-progress-fill" style="width:${Math.max(8, pct)}%"></div></div>` : ''}
+        ${busy ? `<div class="gn-egg-progress-track" style="margin:6px 0;"><div class="gn-egg-progress-fill" style="transform:scaleX(${(Math.max(8, pct) / 100).toFixed(4)})"></div></div>` : ''}
         <div class="gn-ws-switches" style="margin-top:6px;">
           ${renderSwitchRow('启动与定时检查新版本（每 6 小时）', 'data-ws-updater-bool="autoCheck"', updCfg.autoCheck !== false)}
           ${renderSwitchRow('发现新版时自动后台静默更新并热生效', 'data-ws-updater-bool="autoInstall"', updCfg.autoInstall === true)}
         </div>
         ${st.asarUpdateHint ? `<div class="gn-ws-sub" style="margin-top:4px;color:var(--gn-hive-gold);">${escWorkshopHtml(st.asarUpdateHint)}</div>` : ''}
-      </div>
-    `;
+      `,
+    );
   }
 
   function renderVoiceSettingsCardHtml(c) {
@@ -1976,21 +3418,20 @@ export function createThemeWorkshopController(deps) {
       else packBadge = '⏳ 尚未下载 4 角色拓展语音包（Neon 音色兜底中）';
     }
     const volPct = Math.round((Number.isFinite(Number(v.volume)) ? Number(v.volume) : 0.85) * 100);
-    return `
-      <div class="gn-ws-card">
-        <div class="gn-ws-card-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span>🎙️ 8. 5 角色语音与防打扰提醒</span>
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <button type="button" class="gn-pill" data-ws-act="open-voice-widgets" title="在「🧩 控件商店」中切换语音包模式或导入社区语音控件">🧩 前往控件商店 ↗</button>
-            <button type="button" class="gn-pill" data-ws-act="download-voice-pack">${vst?.installed ? '↻ 校验/重下语音包' : '⬇ 下载 4 角色语音包'}</button>
-          </div>
-        </div>
+    return wrapCollapsibleCard(
+      'voice-settings',
+      `<span>🎙️ 8. 5 角色语音与防打扰提醒</span>
+       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+         <button type="button" class="gn-pill" data-ws-act="open-voice-widgets" title="在「🧩 控件商店」中切换语音包模式或导入社区语音控件">🧩 前往控件商店 ↗</button>
+         <button type="button" class="gn-pill" data-ws-act="download-voice-pack">${vst?.installed ? '↻ 校验/重下语音包' : '⬇ 下载 4 角色语音包'}</button>
+       </div>`,
+      `
         <div class="gn-ws-sub">${packBadge}</div>
         <div class="gn-ws-switches">
           ${renderSwitchRow('语音总开关（含彩蛋）', 'data-ws-voice-bool="enabled"', v.enabled !== false && c.easterEggs?.soundEnabled !== false)}
           ${renderSwitchRow('12 彩蛋语音', 'data-ws-voice-bool="easterEggs"', v.easterEggs !== false)}
           ${renderSwitchRow('情境事件播报', 'data-ws-voice-bool="events"', v.events !== false)}
-          ${renderSwitchRow('时间节日与成就', 'data-ws-voice-bool="timeAndAchievements"', v.timeAndAchievements !== false)}
+          ${renderSwitchRow('时间节日问候', 'data-ws-voice-bool="timeAndAchievements"', v.timeAndAchievements !== false)}
           ${renderSwitchRow('Swarm 成员搭话', 'data-ws-voice-bool="swarm"', v.swarm !== false)}
           ${renderSwitchRow('开机角色问候', 'data-ws-voice-bool="startup"', v.startup !== false)}
         </div>
@@ -2005,103 +3446,16 @@ export function createThemeWorkshopController(deps) {
           <input type="text" maxlength="5" placeholder="例如 08-18" value="${escWorkshopHtml(v.birthday || '')}" data-ws-voice-birthday="1" style="max-width:110px;" />
           <span class="gn-ws-sub">全局被动语音频次 ≤ 90s/条，英文界面自动切英文字幕</span>
         </div>
-      </div>
-    `;
-  }
-
-  function renderAchievementsTabHtml(c) {
-    const achData = state.achievementsData || {};
-    const catalog = Array.isArray(achData.catalog) ? achData.catalog : [];
-    const unlockedSet = new Set(Array.isArray(c.achievements?.unlocked) ? c.achievements.unlocked : (achData.unlocked || []));
-    const stats = c.achievements?.stats || achData.stats || {};
-    const rewards = achData.rewards || { skins: ['default'], titles: [], secretLines: [] };
-    const total = catalog.length || 17;
-    const doneCount = catalog.filter((a) => unlockedSet.has(a.id)).length;
-    const pct = Math.min(100, Math.round((doneCount / Math.max(1, total)) * 100));
-    const platinumUnlocked = unlockedSet.has('ach-platinum');
-    const activeSkin = c.voice?.activeSkin || 'default';
-    const activeTitle = c.voice?.activeTitle || '';
-    const skinsMap = achData.skinsCatalog || {};
-    const skinsSt = achData.skinsStatus || {};
-
-    const metricProgress = (a) => {
-      if (unlockedSet.has(a.id)) return `${a.target}/${a.target}`;
-      const m = a.metric;
-      if (m === 'seenRoles') return `${Array.isArray(stats.seenRoles) ? stats.seenRoles.length : 0}/${a.target}`;
-      if (m === 'seenKeywords') return `${Array.isArray(stats.seenKeywords) ? stats.seenKeywords.length : 0}/${a.target}`;
-      if (m === 'hasSwarm') return `${stats.hasSwarm ? 1 : 0}/1`;
-      if (m === 'hasAskQuestion') return `${stats.hasAskQuestion ? 1 : 0}/1`;
-      if (m === 'hasNightOwl') return `${stats.hasNightOwl ? 1 : 0}/1`;
-      if (m === 'baseUnlockedCount') return `${catalog.filter((x) => x.id !== 'ach-platinum' && unlockedSet.has(x.id)).length}/16`;
-      return `${Math.min(a.target, Number(stats[m]) || 0)}/${a.target}`;
-    };
-
-    const skinCards = Object.values(skinsMap).map((sk) => {
-      const isDefault = sk.id === 'default';
-      const unlocked = isDefault || !sk.unlockAchievementId || unlockedSet.has(sk.unlockAchievementId);
-      const st = skinsSt[sk.id] || { installed: isDefault };
-      const installed = isDefault || Boolean(st.installed);
-      const equipped = activeSkin === sk.id;
-      let btnHtml = '<span class="gn-ws-sub">🔒 未解锁</span>';
-      if (unlocked) {
-        if (equipped) btnHtml = '<span class="gn-pill is-primary">✓ 穿戴中</span>';
-        else if (installed) btnHtml = `<button type="button" class="gn-pill" data-ws-equip-skin="${escWorkshopHtml(sk.id)}">换装此皮肤</button>`;
-        else btnHtml = `<button type="button" class="gn-pill is-primary" data-ws-dl-skin="${escWorkshopHtml(sk.id)}">${st.state === 'downloading' ? '下载中...' : '⬇ 下载皮肤包'}</button>`;
-      }
-      return `
-        <div class="gn-egg-card ${unlocked ? 'is-unlocked' : ''}">
-          <div class="gn-egg-card-top">
-            <span>${unlocked ? '✨' : '🔒'} ${escWorkshopHtml(sk.name)}</span>
-            ${btnHtml}
-          </div>
-          <div class="gn-egg-card-hint">${escWorkshopHtml(sk.description || '')}</div>
+        <div class="gn-ws-row" style="flex-wrap:wrap;gap:5px;margin-top:4px;">
+          <span class="gn-ws-sub" style="width:100%;">💬 5 角色私房话与合唱试听（已全部开放，无需门槛直接试听）</span>
+          <button type="button" class="gn-pill" data-ws-play-secret="secret-line-1">▶ 私房话 ①</button>
+          <button type="button" class="gn-pill" data-ws-play-secret="secret-line-2">▶ 私房话 ②</button>
+          <button type="button" class="gn-pill" data-ws-play-secret="secret-line-3">▶ 私房话 ③</button>
+          <button type="button" class="gn-pill" data-ws-play-secret="secret-line-4">▶ 私房话 ④</button>
+          <button type="button" class="gn-pill is-primary" data-ws-act="play-chorus">🎵 5 角色大合唱</button>
         </div>
-      `;
-    }).join('');
-
-    const achCards = catalog.map((a) => {
-      const done = unlockedSet.has(a.id);
-      let actionBtn = '';
-      if (done) {
-        if (a.rewardType === 'title' || a.rewardTitle) {
-          const tVal = a.rewardTitle || a.rewardValue;
-          const wearing = activeTitle === tVal;
-          actionBtn = `<button type="button" class="gn-pill ${wearing ? 'is-primary' : ''}" data-ws-equip-title="${escWorkshopHtml(wearing ? '' : tVal)}">${wearing ? '✓ 佩戴中' : '佩戴称号'}</button>`;
-        } else if (a.rewardType === 'secret-line') {
-          actionBtn = `<button type="button" class="gn-pill" data-ws-play-secret="${escWorkshopHtml(a.rewardValue)}">▶ 听私房话</button>`;
-        }
-      }
-      return `
-        <div class="gn-egg-card ${done ? 'is-unlocked' : ''}">
-          <div class="gn-egg-card-top">
-            <span>${a.icon || '🏆'} ${escWorkshopHtml(a.title)}</span>
-            <span class="gn-ws-sub">${done ? '✅ 已达成' : metricProgress(a)}</span>
-          </div>
-          <div class="gn-egg-card-widget">${escWorkshopHtml(a.desc)}</div>
-          <div class="gn-egg-card-hint">🎁 奖励：${escWorkshopHtml(a.rewardText)}</div>
-          ${actionBtn ? `<div style="margin-top:4px;display:flex;gap:6px;">${actionBtn}</div>` : ''}
-        </div>
-      `;
-    }).join('');
-
-    return `
-      <div class="gn-ws-grid">
-        <div class="gn-ws-card" style="grid-column:1 / -1;">
-          <div class="gn-ws-card-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span>🏆 基米窝成就殿堂（已达成 ${doneCount} / ${total} · 独立于 12 彩蛋图鉴）</span>
-            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-              ${activeTitle ? `<button type="button" class="gn-pill" data-ws-equip-title="">卸下称号「${escWorkshopHtml(activeTitle)}」</button>` : ''}
-              ${platinumUnlocked ? '<button type="button" class="gn-pill is-primary" data-ws-act="play-chorus">🎵 播放 5 角色全成就大合唱</button>' : '<span class="gn-ws-sub">集齐 16 项解锁终极全成就皮肤与合唱</span>'}
-            </div>
-          </div>
-          <div class="gn-egg-progress-track"><div class="gn-egg-progress-fill" style="width:${pct}%"></div></div>
-          <div class="gn-ws-card-title" style="margin-top:4px;">👗 5 角色×7 动作全套立绘皮肤变体</div>
-          <div class="gn-egg-grid">${skinCards}</div>
-          <div class="gn-ws-card-title" style="margin-top:6px;">🏅 全部成就（${doneCount}/${total}）</div>
-          <div class="gn-egg-grid">${achCards || '<div class="gn-ws-sub">成就目录加载中…</div>'}</div>
-        </div>
-      </div>
-    `;
+      `,
+    );
   }
 
   function renderStartupCardHtml(c) {
@@ -2117,12 +3471,11 @@ export function createThemeWorkshopController(deps) {
 
     const curStyle = ['starlight-sketch', 'custom-video'].includes(st.style) ? st.style : 'starlight-sketch';
     const customVidName = st.customVideoPath ? String(st.customVideoPath).split(/[\\/]/).pop() : '';
-    return `
-      <div class="gn-ws-card">
-        <div class="gn-ws-card-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span>🌌 6. 启动动画（巨型哈基米星座觉醒 + 自定义 MP4）</span>
-          <button type="button" class="gn-pill is-primary" data-ws-act="replay-startup">✨ 立即重播预览</button>
-        </div>
+    return wrapCollapsibleCard(
+      'startup',
+      `<span>🌌 6. 启动动画（巨型哈基米星座觉醒 + 自定义 MP4）</span>
+       <button type="button" class="gn-pill is-primary" data-ws-act="replay-startup">✨ 立即重播预览</button>`,
+      `
         <div class="gn-ws-row" style="margin:6px 0 8px;flex-wrap:wrap;gap:6px;">
           <button type="button" class="gn-pill ${curStyle === 'starlight-sketch' ? 'is-active' : ''}" data-ws-act="preview-startup-style" data-style="starlight-sketch">🌌 巨型哈基米星座觉醒</button>
           <button type="button" class="gn-pill ${curStyle === 'custom-video' ? 'is-active' : ''}" data-ws-act="preview-startup-style" data-style="custom-video">🎬 自定义开机视频</button>
@@ -2146,8 +3499,8 @@ export function createThemeWorkshopController(deps) {
             <button type="button" class="gn-pill" data-ws-act="restore-startup-asar">↺ 移除旧版 preload 0ms 补丁（推荐改用上方 5 号卡原生引导）</button>
           </div>
         ` : ''}
-      </div>
-    `;
+      `,
+    );
   }
 
   function renderHostAsarCardHtml() {
@@ -2179,9 +3532,10 @@ export function createThemeWorkshopController(deps) {
       : '未找到本地客户端安装包，插件保持纯 CDP 兼容运行';
     const cmdText = state.hostAsarCmdHint || (asar?.patched ? asar?.cliRestoreCmd : asar?.cliApplyCmd) || '';
 
-    return `
-      <div class="gn-ws-card">
-        <div class="gn-ws-card-title">⚡ 5. 原生 0ms 沉浸引导（免 19222 端口）</div>
+    return wrapCollapsibleCard(
+      'host-asar',
+      '⚡ 5. 原生 0ms 沉浸引导（免 19222 端口）',
+      `
         <div class="gn-ws-sub">当前连接模式：<strong>${badgeText}</strong></div>
         <div class="gn-ws-sub" style="margin-top:4px;">${escWorkshopHtml(coexistHint)}</div>
         ${asar?.found ? `
@@ -2192,8 +3546,8 @@ export function createThemeWorkshopController(deps) {
           </div>
         ` : ''}
         ${state.hostAsarCmdHint ? `<div class="gn-ws-sub" style="margin-top:4px;word-break:break-all;">关闭 Antigravity 后在终端执行：<code>${escWorkshopHtml(state.hostAsarCmdHint)}</code></div>` : ''}
-      </div>
-    `;
+      `,
+    );
   }
 
   function renderEggDexCardHtml(c) {
@@ -2225,29 +3579,774 @@ export function createThemeWorkshopController(deps) {
       `;
     }).join('');
 
-    return `
-      <div class="gn-ws-card">
-        <div class="gn-ws-card-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span>🥚 7. 哈基米彩蛋图鉴（已发现 ${found} / ${total}）</span>
-          <div style="display:flex;gap:6px;align-items:center;">
-            ${allDone ? `<button type="button" class="gn-pill is-primary" data-ws-act="supreme-parade">👑 召唤至尊圆头耄耋阅兵</button>` : '<span class="gn-ws-sub">集齐 12 枚解锁终极隐藏彩蛋</span>'}
-            <button type="button" class="gn-pill" data-ws-act="reset-eggs" title="清空收集记录" style="${state.confirmKey === 'reset-eggs' ? 'border-color:#F87171;color:#FCA5A5;background:rgba(239,68,68,0.18);' : ''}" ${state.actionPending ? 'disabled' : ''}>${state.confirmKey === 'reset-eggs' ? '⚠️ 确认重置？' : '↺ 重置图鉴'}</button>
+    return wrapCollapsibleCard(
+      'egg-dex',
+      `<span>🥚 7. 哈基米彩蛋图鉴（已发现 ${found} / ${total}）</span>
+       <div style="display:flex;gap:6px;align-items:center;">
+         ${allDone ? `<button type="button" class="gn-pill is-primary" data-ws-act="supreme-parade">👑 召唤至尊圆头耄耋阅兵</button>` : '<span class="gn-ws-sub">集齐 12 枚解锁终极隐藏彩蛋</span>'}
+         <button type="button" class="gn-pill" data-ws-act="reset-eggs" title="清空收集记录" style="${state.confirmKey === 'reset-eggs' ? 'border-color:#F87171;color:#FCA5A5;background:rgba(239,68,68,0.18);' : ''}" ${state.actionPending ? 'disabled' : ''}>${state.confirmKey === 'reset-eggs' ? '⚠️ 确认重置？' : '↺ 重置图鉴'}</button>
+       </div>`,
+      `
+        <div class="gn-egg-progress-track"><div class="gn-egg-progress-fill" style="transform:scaleX(${(Math.max(0, Math.min(100, pct)) / 100).toFixed(4)})"></div></div>
+        <div class="gn-egg-grid">${cardsHtml || '<div class="gn-ws-sub">图鉴目录加载中…</div>'}</div>
+      `,
+    );
+  }
+
+  function readTelemetryLocalCache() {
+    try {
+      const raw = localStorage.getItem(TELEMETRY_CACHE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeTelemetryLocalCache(overview, daily) {
+    try {
+      localStorage.setItem(TELEMETRY_CACHE_KEY, JSON.stringify({ overview, daily, cachedAt: Date.now() }));
+    } catch {}
+  }
+
+  async function loadTelemetry(force = false) {
+    if (state.telemetryLoading) return;
+    if (!force && state.telemetryData && (Date.now() - state.telemetryUpdatedAt) < 4000) return;
+    state.telemetryLoading = true;
+    state.telemetryError = '';
+    if (state.open && state.tab === 'telemetry') render();
+    try {
+      const [ovRes, dailyRes] = await Promise.all([
+        deps.hostApi('/api/telemetry/overview'),
+        deps.hostApi('/api/telemetry/daily?days=30').catch(() => null),
+      ]);
+      if (ovRes && (ovRes.ok || ovRes.current || ovRes.today || ovRes.quota)) {
+        state.telemetryData = ovRes;
+        if (dailyRes) state.telemetryDaily = dailyRes;
+        state.telemetryOffline = false;
+        state.telemetryUpdatedAt = Date.now();
+        writeTelemetryLocalCache(ovRes, dailyRes || state.telemetryDaily);
+      } else {
+        throw new Error(ovRes?.error || '遥测接口暂未就绪');
+      }
+    } catch (err) {
+      const cached = readTelemetryLocalCache();
+      if (cached?.overview) {
+        state.telemetryData = cached.overview;
+        state.telemetryDaily = cached.daily || state.telemetryDaily;
+        state.telemetryOffline = true;
+        state.telemetryError = String(err?.message || 'Sidecar 离线，展示本地缓存快照');
+      } else {
+        state.telemetryOffline = true;
+        state.telemetryError = String(err?.message || '无法读取遥测数据');
+      }
+    } finally {
+      state.telemetryLoading = false;
+      if (state.open && state.tab === 'telemetry') render();
+    }
+  }
+
+  function stopTelemetryPolling() {
+    if (telemetryPollTimer) {
+      clearInterval(telemetryPollTimer);
+      telemetryPollTimer = null;
+    }
+  }
+
+  function syncTelemetryPolling() {
+    const shouldPoll = Boolean(state.open && state.tab === 'telemetry' && (typeof document === 'undefined' || !document.hidden));
+    if (!shouldPoll) {
+      stopTelemetryPolling();
+      return;
+    }
+    if (!telemetrySyncBound && typeof document !== 'undefined') {
+      telemetrySyncBound = true;
+      document.addEventListener('visibilitychange', () => {
+        syncTelemetryPolling();
+        if (!document.hidden && state.open && state.tab === 'telemetry') {
+          void loadTelemetry(false);
+        }
+      });
+    }
+    if (!telemetryPollTimer) {
+      telemetryPollTimer = setInterval(() => {
+        if (state.open && state.tab === 'telemetry' && (typeof document === 'undefined' || !document.hidden)) {
+          void loadTelemetry(false);
+        }
+      }, 15000);
+    }
+  }
+
+  async function triggerTelemetryQuotaSync() {
+    showWorkshopToast('正在向主窗口请求捕获官方配额快照（Models & Usage）...');
+    try {
+      await deps.hostApi('/api/theme/event', {
+        method: 'POST',
+        body: JSON.stringify({ type: 'telemetry-sync-quota', source: 'sidecar', role: 'neon' }),
+      });
+      setTimeout(() => void loadTelemetry(true), 1200);
+    } catch {
+      showWorkshopToast('发送同步信号失败：请检查 Sidecar 连接', true);
+    }
+  }
+
+  function triggerBlobDownload(url, filename) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  async function generateTelemetryCard(mode = 'download') {
+    if (state.telemetryCardGenerating) return;
+    state.telemetryCardGenerating = true;
+    render();
+    try {
+      const norm = normalizeTelemetryOverview(state.telemetryData, state.telemetryDaily);
+      const logoSrc = typeof GEMINEKO_ASSETS === 'object' && GEMINEKO_ASSETS?.logo ? GEMINEKO_ASSETS.logo : '';
+      const { blob, dataUrl } = await renderTelemetryCardCanvas(norm, logoSrc);
+      telemetryCardBlob = blob;
+      state.telemetryCardUrl = dataUrl;
+      const filename = `gemineko-telemetry-${new Date().toISOString().slice(0, 10)}.png`;
+      if (mode === 'download') {
+        if (blob) {
+          const objUrl = URL.createObjectURL(blob);
+          triggerBlobDownload(objUrl, filename);
+          setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+        } else {
+          triggerBlobDownload(dataUrl, filename);
+        }
+        showWorkshopToast(`📸 已生成并下载算力战报 PNG：${filename}`);
+      } else if (mode === 'copy') {
+        await copyTelemetryCardImage();
+      }
+    } catch (err) {
+      showWorkshopToast(`生成战报图片失败：${err?.message || err}`, true);
+    } finally {
+      state.telemetryCardGenerating = false;
+      if (state.open && state.tab === 'telemetry') render();
+    }
+  }
+
+  async function copyTelemetryCardImage() {
+    if (!telemetryCardBlob && !state.telemetryCardUrl) {
+      await generateTelemetryCard('copy');
+      return;
+    }
+    try {
+      if (telemetryCardBlob && typeof ClipboardItem === 'function' && navigator.clipboard?.write) {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': telemetryCardBlob })]);
+        showWorkshopToast('📋 算力战报 PNG 已复制到剪贴板，可直接粘贴晒图！');
+        return;
+      }
+    } catch {}
+    showWorkshopToast('当前浏览器环境不支持直接写入图片剪贴板，请点击「下载 PNG」保存', true);
+  }
+
+  function renderTelemetryTabHtml(c) {
+    if (state.telemetryLoading && !state.telemetryData) {
+      return `
+        <div class="gn-tm-shell">
+          <div class="gn-tm-head gn-ws-card">
+            <div>
+              <div class="gn-tm-title">📊 星穹观测台 · 算力档案馆</div>
+              <div class="gn-ws-sub">正在扫描本地对话星轨与配额快照...</div>
+            </div>
+          </div>
+          <div class="gn-tm-bento">
+            <div class="gn-ws-card gn-tm-skeleton"></div>
+            <div class="gn-ws-card gn-tm-skeleton"></div>
+            <div class="gn-ws-card gn-tm-skeleton"></div>
           </div>
         </div>
-        <div class="gn-egg-progress-track"><div class="gn-egg-progress-fill" style="width:${pct}%"></div></div>
-        <div class="gn-egg-grid">${cardsHtml || '<div class="gn-ws-sub">图鉴目录加载中…</div>'}</div>
+      `;
+    }
+
+    const norm = normalizeTelemetryOverview(state.telemetryData, state.telemetryDaily);
+    const q = norm.quota;
+    const cur = norm.current;
+    const td = norm.today;
+    const curRole = TELEMETRY_ROLE_META[cur.role] || TELEMETRY_ROLE_META.neon;
+    const comment = pickCatgirlCommentary(norm);
+    const total30dTok = norm.daily30d.reduce((s, d) => s + d.totalTokens, 0);
+    const total30dCache = norm.daily30d.reduce((s, d) => s + d.cacheReadTokens, 0);
+    const activeDays30d = norm.daily30d.filter((d) => d.turns > 0 || d.totalTokens > 0).length;
+
+    const statusBadge = state.telemetryOffline
+      ? '<span class="gn-tm-pill is-warn">⚠️ 离线缓存快照</span>'
+      : (norm.highPressure
+        ? '<span class="gn-tm-pill is-alert">⚡ 高压脉冲预警</span>'
+        : '<span class="gn-tm-pill is-ok">✦ 本地只读实时态</span>');
+
+    const unsyncedBanner = !q.synced
+      ? `<div class="gn-tm-banner is-unsynced">
+          <div>
+            <strong>🛰️ 官方配额待同步</strong>：本地上下文、星海与 5 哈基米排行已就绪；为避免误导，未捕获官方快照前绝不假报 0%。
+          </div>
+          <button type="button" class="gn-pill is-primary" data-ws-act="tm-sync-quota">📡 同步官方配额</button>
+        </div>`
+      : '';
+
+    const offlineBanner = state.telemetryOffline
+      ? `<div class="gn-tm-banner is-offline">
+          <span>⚠️ 无法连接遥测聚合接口（${escWorkshopHtml(state.telemetryError || '离线')}），当前显示最近一次本地缓存快照。</span>
+          <button type="button" class="gn-pill" data-ws-act="tm-refresh">↻ 重试连接</button>
+        </div>`
+      : '';
+
+    const poolRows = [
+      { label: '5h 滚动池', pct: q.fiveHourPct, resetMs: q.fiveHourResetInMs, etaMs: q.fiveHourEtaMs },
+      { label: 'Weekly 周池', pct: q.weeklyPct, resetMs: q.weeklyResetInMs, etaMs: q.etaMs ?? q.weeklyEtaMs },
+    ];
+
+    const quotaCardsHtml = poolRows.map((row) => {
+      const pctTxt = formatPctOrPending(row.pct, q.synced);
+      const fillW = q.synced && row.pct !== null ? row.pct : 0;
+      const isLow = q.synced && row.pct !== null && row.pct <= 20;
+      return `
+        <div class="gn-tm-quota-row ${!q.synced ? 'is-pending' : (isLow ? 'is-low' : '')}">
+          <div class="gn-tm-quota-top">
+            <span>${row.label}</span>
+            <strong>${pctTxt}</strong>
+          </div>
+          <div class="gn-tm-bar-track"><div class="gn-tm-bar-fill ${isLow ? 'is-low' : ''}" style="transform:scaleX(${(Math.max(0, Math.min(100, Number(fillW) || 0)) / 100).toFixed(4)})"></div></div>
+          <div class="gn-tm-quota-meta">
+            <span>重置: ${formatDurationShort(row.resetMs)}</span>
+            <span>ETA: ${q.synced ? formatDurationShort(row.etaMs) : '待同步'}</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    const rolesHtml = norm.roles.map((r) => `
+      <div class="gn-tm-role-row ${r.isMvp ? 'is-mvp' : ''}">
+        <div class="gn-tm-role-head">
+          <span class="gn-tm-role-name">
+            <span class="gn-tm-role-dot" style="background:${r.color};"></span>
+            <span>${r.icon} ${escWorkshopHtml(r.title)}</span>
+            ${r.isMvp ? '<span class="gn-tm-mvp-tag">👑 MVP</span>' : ''}
+          </span>
+          <span class="gn-tm-mono">${r.turns} 轮 · ${formatCompactTokens(r.tokens)} (${r.sharePct}%)</span>
+        </div>
+        <div class="gn-tm-bar-track"><div class="gn-tm-bar-fill" style="transform:scaleX(${(Math.max(0, Math.min(100, Number(r.sharePct) || 0)) / 100).toFixed(4)});background:${r.color};"></div></div>
+        ${r.favoriteTool ? `<div class="gn-tm-role-sub">偏好工具：<code>${escWorkshopHtml(r.favoriteTool)}</code></div>` : ''}
+      </div>
+    `).join('');
+
+    const sessionsHtml = norm.topSessions.length
+      ? norm.topSessions.map((s, idx) => {
+          const rm = TELEMETRY_ROLE_META[s.role] || TELEMETRY_ROLE_META.neon;
+          const warnCls = s.contextPct >= 85 ? 'is-low' : '';
+          return `
+            <div class="gn-tm-sess-row">
+              <div class="gn-tm-sess-top">
+                <span class="gn-tm-sess-title">#${idx + 1} ${rm.icon} ${escWorkshopHtml(s.title.slice(0, 32))}</span>
+                <span class="gn-tm-mono ${s.contextPct >= 85 ? 'is-alert-text' : ''}">${s.contextPct}% · ${formatCompactTokens(s.contextTokens)}/${formatCompactTokens(s.contextLimit)}</span>
+              </div>
+              <div class="gn-tm-bar-track"><div class="gn-tm-bar-fill ${warnCls}" style="transform:scaleX(${(Math.max(0, Math.min(100, Number(s.contextPct) || 0)) / 100).toFixed(4)});${s.contextPct < 85 ? `background:${rm.color};` : ''}"></div></div>
+              <div class="gn-tm-sess-sub">${escWorkshopHtml(s.model)} · ${s.turns} 轮 · 压缩 ${s.checkpointStep} 次</div>
+            </div>
+          `;
+        }).join('')
+      : '<div class="gn-tm-empty">暂无历史对话上下文记录</div>';
+
+    return `
+      <div class="gn-tm-shell">
+        <div class="gn-ws-card gn-tm-head">
+          <div class="gn-tm-head-info">
+            <div class="gn-tm-title">📊 星穹观测台 · 算力档案馆 ${statusBadge}</div>
+            <div class="gn-ws-sub">纯本地只读扫描 transcript.jsonl + 持久化配额快照 · 当前激活控件：<code>${escWorkshopHtml(TELEMETRY_DECK_LEGACY_PACK_ALIAS[String(c.widgetSlots?.['telemetry-deck'] || '').trim().toLowerCase()] || c.widgetSlots?.['telemetry-deck'] || 'official-td-holo-cone')}</code></div>
+          </div>
+          <div class="gn-tm-head-actions">
+            <button type="button" class="gn-pill" data-ws-act="tm-open-slot" title="在控件商店切换主窗口观测台全息形态">🧩 切换控件形态</button>
+            <button type="button" class="gn-pill" data-ws-act="tm-refresh" ${state.telemetryLoading ? 'disabled' : ''}>${state.telemetryLoading ? '⏳ 刷新中...' : '🔄 手动刷新'}</button>
+            <button type="button" class="gn-pill is-primary" data-ws-act="tm-gen-card" ${state.telemetryCardGenerating ? 'disabled' : ''}>${state.telemetryCardGenerating ? '⏳ 绘制中...' : '📸 下载战报 PNG'}</button>
+          </div>
+        </div>
+
+        ${unsyncedBanner}
+        ${offlineBanner}
+
+        <div class="gn-tm-bento">
+          <section class="gn-ws-card gn-tm-card ${q.low ? 'is-pulse-warn' : ''}">
+            <div class="gn-tm-card-head">
+              <span>🛰️ 双轨配额 & 耗尽 ETA</span>
+              <span class="gn-tm-tag">${escWorkshopHtml(q.planTier.toUpperCase())} · ${escWorkshopHtml(q.activeGroup)}</span>
+            </div>
+            ${quotaCardsHtml}
+            <div class="gn-tm-kv-row">
+              <span>AI Credits</span>
+              <strong>${q.aiCredits !== null ? escWorkshopHtml(String(q.aiCredits)) : '—'}</strong>
+            </div>
+          </section>
+
+          <section class="gn-ws-card gn-tm-card ${cur.contextPct >= 85 ? 'is-pulse-warn' : ''}">
+            <div class="gn-tm-card-head">
+              <span>🌌 上下文奇点 & 缓存折射率</span>
+              <span class="gn-tm-tag">${curRole.icon} ${escWorkshopHtml(cur.model)}</span>
+            </div>
+            <div class="gn-tm-big-row">
+              <strong class="gn-tm-big-val ${cur.contextPct >= 85 ? 'is-alert-text' : ''}">${cur.contextPct}%</strong>
+              <span class="gn-tm-mono">${formatCompactTokens(cur.contextTokens)} / ${formatCompactTokens(cur.contextLimit)}</span>
+            </div>
+            <div class="gn-tm-bar-track"><div class="gn-tm-bar-fill ${cur.contextPct >= 85 ? 'is-low' : ''}" style="transform:scaleX(${(Math.max(0, Math.min(100, Number(cur.contextPct) || 0)) / 100).toFixed(4)})"></div></div>
+            <div class="gn-tm-metrics-grid">
+              <div class="gn-tm-mini-stat"><span>自动压缩</span><strong>${cur.checkpointStep} 次</strong></div>
+              <div class="gn-tm-mini-stat"><span>本轮新增</span><strong>${formatCompactTokens(cur.lastTurnTokens)}</strong></div>
+              <div class="gn-tm-mini-stat"><span>缓存命中率</span><strong>${cur.cacheHitPct}%</strong></div>
+              <div class="gn-tm-mini-stat"><span>估算省流</span><strong>${cur.savedPct}%</strong></div>
+            </div>
+          </section>
+
+          <section class="gn-ws-card gn-tm-card">
+            <div class="gn-tm-card-head">
+              <span>⚡ 今日算力脉冲 & 猫娘点评</span>
+              <span class="gn-tm-tag">${td.turns} 轮 · ${td.sessionsCount} 会话</span>
+            </div>
+            <div class="gn-tm-big-row">
+              <strong class="gn-tm-big-val">${formatCompactTokens(td.totalTokens)}</strong>
+              <span class="gn-tm-mono">缓存命中 ${td.cacheHitPct}%</span>
+            </div>
+            <div class="gn-tm-comment-bubble">💬 ${escWorkshopHtml(comment)}</div>
+            <div class="gn-tm-card-foot">
+              <button type="button" class="gn-pill" data-ws-act="tm-copy-card" ${state.telemetryCardGenerating ? 'disabled' : ''}>📋 复制战报图</button>
+              <button type="button" class="gn-pill" data-ws-act="tm-gen-card" ${state.telemetryCardGenerating ? 'disabled' : ''}>💾 导出 PNG</button>
+            </div>
+          </section>
+        </div>
+
+        ${state.telemetryCardUrl ? `
+          <div class="gn-ws-card gn-tm-card-preview">
+            <div class="gn-tm-card-head">
+              <span>🎴 最新生成的「哈基米算力战报 PNG 卡片」</span>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="gn-pill" data-ws-act="tm-copy-card">📋 复制图片</button>
+                <button type="button" class="gn-pill is-primary" data-ws-act="tm-gen-card">💾 重新下载</button>
+              </div>
+            </div>
+            <img src="${state.telemetryCardUrl}" alt="哈基米算力战报预览" class="gn-tm-preview-img" />
+          </div>
+        ` : ''}
+
+        <div class="gn-tm-charts-grid">
+          <section class="gn-ws-card gn-tm-card">
+            <div class="gn-tm-card-head">
+              <span>📈 近 30 天 Token 消耗 & 缓存折射趋势</span>
+              <span class="gn-tm-mono">累计 ${formatCompactTokens(total30dTok)} · 缓存 ${formatCompactTokens(total30dCache)} · 活跃 ${activeDays30d} 天</span>
+            </div>
+            ${buildTrend30dSvg(norm.daily30d)}
+            <div class="gn-tm-legend">
+              <span><i style="background:#38BDF8;"></i>总消耗 Token</span>
+              <span><i style="background:#F472B6;"></i>缓存命中率 (%)</span>
+            </div>
+          </section>
+
+          <section class="gn-ws-card gn-tm-card">
+            <div class="gn-tm-card-head">
+              <span>✨ 18 周星海活跃阵（星等发光图）</span>
+              <span class="gn-tm-mono">悬浮星点查看当日明细</span>
+            </div>
+            ${buildHeatmap18wSvg(norm.heatDays)}
+            <div class="gn-tm-legend">
+              <span>暗星</span>
+              <span><i style="background:#38BDF8;"></i>微光</span>
+              <span><i style="background:#818CF8;"></i>一等</span>
+              <span><i style="background:#C084FC;"></i>亮星</span>
+              <span><i style="background:#FBBF24;"></i>超新星</span>
+            </div>
+          </section>
+        </div>
+
+        <div class="gn-tm-charts-grid">
+          <section class="gn-ws-card gn-tm-card">
+            <div class="gn-tm-card-head">
+              <span>🐱 5 哈基米出勤深度榜</span>
+              <span class="gn-tm-tag">${norm.mvpRole ? `MVP: ${norm.mvpRole.title}` : '待统计'}</span>
+            </div>
+            <div class="gn-tm-list">${rolesHtml}</div>
+          </section>
+
+          <section class="gn-ws-card gn-tm-card">
+            <div class="gn-tm-card-head">
+              <span>🧭 Top 会话上下文排行</span>
+              <span class="gn-tm-tag">按上下文深度</span>
+            </div>
+            <div class="gn-tm-list">${sessionsHtml}</div>
+          </section>
+        </div>
+      </div>
+    `;
+  }
+
+  function syncMobileDraftFromStatus(data) {
+    const b = data?.bridge || {};
+    const r = data?.relay || {};
+    state.mobileDraft = {
+      bridgePort: String(b.port || 28016),
+      host: String(r.host || ''),
+      port: String(r.port || 22),
+      username: String(r.username || 'ubuntu'),
+      remotePort: String(r.remotePort || 28016),
+      hostFingerprint: String(r.hostFingerprint || ''),
+    };
+  }
+
+  async function loadMobileConnectStatus(silent = false) {
+    if (!silent) {
+      state.mobileConnectLoading = true;
+      state.mobileConnectError = '';
+      if (state.open && state.tab === 'mobile') render();
+    }
+    try {
+      const res = await deps.hostApi('/api/mobile-connect/status');
+      if (res?.ok) {
+        state.mobileConnect = res;
+        state.mobileConnectError = '';
+        if (!silent || !state.mobileDraft.host) {
+          syncMobileDraftFromStatus(res);
+        }
+      } else {
+        state.mobileConnectError = res?.error || '读取桌面直连状态失败';
+      }
+    } catch (err) {
+      state.mobileConnectError = err?.message || '无法连接 Sidecar 后端';
+    } finally {
+      state.mobileConnectLoading = false;
+      if (state.open && state.tab === 'mobile') {
+        const ae = typeof document !== 'undefined' ? document.activeElement : null;
+        const root = document.getElementById('gn-theme-workshop');
+        const editingInput = Boolean(ae && root && root.contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA'));
+        if (!editingInput) render();
+      }
+    }
+  }
+
+  async function runMobileConnectAction(pendingKey, url, payload = {}, opts = {}) {
+    state.mobileConnectPending = pendingKey;
+    render();
+    try {
+      const res = await deps.hostApi(url, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (!res?.ok) {
+        showWorkshopToast(res?.error || '操作失败', true);
+        return null;
+      }
+      if (res.bridge && res.relay) {
+        state.mobileConnect = res;
+        syncMobileDraftFromStatus(res);
+      } else if (res.relay) {
+        state.mobileConnect = { ...(state.mobileConnect || {}), relay: res.relay };
+      } else if (opts.reload !== false) {
+        await loadMobileConnectStatus(true);
+      }
+      if (opts.toast) {
+        showWorkshopToast(typeof opts.toast === 'function' ? opts.toast(res) : opts.toast);
+      }
+      return res;
+    } catch (err) {
+      showWorkshopToast(`操作失败：${err?.message || err}`, true);
+      return null;
+    } finally {
+      state.mobileConnectPending = '';
+      render();
+    }
+  }
+
+  function formatRelayStateBadge(relay) {
+    const st = String(relay?.state || 'stopped');
+    if (st === 'connected') return { label: '🟢 已连接服务器', cls: 'is-ok' };
+    if (st === 'external') return { label: '🟢 常驻守护托管中', cls: 'is-ok' };
+    if (st === 'connecting') return { label: '🟡 正在握手...', cls: 'is-warn' };
+    if (st === 'reconnecting') return { label: '🟠 断线自动重连中', cls: 'is-warn' };
+    if (st === 'error') return { label: '🔴 连接异常', cls: 'is-err' };
+    return { label: '⚪ 未连接', cls: 'is-idle' };
+  }
+
+  function formatBridgeStateBadge(bridge) {
+    const mode = String(bridge?.mode || 'disabled');
+    if (mode === 'companion') return { label: `🟢 内置桥接就绪 (:${bridge?.effectivePort || 28016})`, cls: 'is-ok' };
+    if (mode === 'external-daemon') return { label: `🟢 常驻守护运行中 (:${bridge?.effectivePort || 28016})`, cls: 'is-ok' };
+    if (mode === 'port-conflict') return { label: '🔴 端口冲突', cls: 'is-err' };
+    if (mode === 'disabled') return { label: '⚪ 已停用直连', cls: 'is-idle' };
+    return { label: '🟡 待启动', cls: 'is-warn' };
+  }
+
+  function renderMobileConnectTabHtml() {
+    const mc = state.mobileConnect;
+    if (state.mobileConnectLoading && !mc) {
+      return '<div class="gn-ws-card">⏳ 正在读取桌面直连与中继隧道状态...</div>';
+    }
+    if (state.mobileConnectError && !mc) {
+      return `
+        <div class="gn-ws-card">
+          <div style="font-size:12.5px;color:#FCA5A5;margin-bottom:8px;">⚠️ ${escWorkshopHtml(state.mobileConnectError)}</div>
+          <button type="button" class="gn-pill is-primary" data-ws-mc-act="refresh">↻ 重新探测</button>
+        </div>
+      `;
+    }
+
+    const bridge = mc?.bridge || {};
+    const relay = mc?.relay || {};
+    const daemon = mc?.daemon || {};
+    const devices = Array.isArray(mc?.devices) ? mc.devices : [];
+    const pending = state.mobileConnectPending;
+    const disabledAttr = pending ? 'disabled' : '';
+    const bBadge = formatBridgeStateBadge(bridge);
+    const rBadge = formatRelayStateBadge(relay);
+    const draft = state.mobileDraft || {};
+
+    const lanUrls = Array.isArray(bridge.lanUrls) ? bridge.lanUrls : [];
+    const lanUrlsHtml = lanUrls.length
+      ? lanUrls.map((u) => `
+          <div class="gn-mc-url-item">
+            <code>${escWorkshopHtml(u)}</code>
+            <button type="button" class="gn-pill" data-ws-mc-copy="${escWorkshopHtml(u)}">复制</button>
+          </div>
+        `).join('')
+      : '<div class="gn-mc-hint">未检测到活跃局域网 IPv4 地址（仅本机 127.0.0.1 可达）</div>';
+
+    const pair = state.mobilePairSession;
+    const pairValid = pair && Number(pair.expiresAt) > Date.now();
+    const pairRemSec = pairValid ? Math.max(1, Math.round((Number(pair.expiresAt) - Date.now()) / 1000)) : 0;
+    const pairHtml = pairValid
+      ? `
+        <div class="gn-mc-pair-box">
+          <div class="gn-mc-pair-code">${escWorkshopHtml(pair.code)}</div>
+          <div class="gn-mc-pair-meta">
+            <span>一次性配对码 · 约 ${Math.floor(pairRemSec / 60)}分${String(pairRemSec % 60).padStart(2, '0')}秒后失效</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:center;margin-top:6px;">
+              <button type="button" class="gn-pill" data-ws-mc-copy="${escWorkshopHtml(pair.code)}">复制配对码</button>
+              <button type="button" class="gn-pill" data-ws-mc-copy="${escWorkshopHtml(pair.pairUri || '')}">复制配对链接</button>
+            </div>
+          </div>
+        </div>
+      `
+      : '<div class="gn-mc-hint">点击下方按钮生成 6 位一次性配对码，在 Gemineko 手机端「添加主机 → 电脑桌面直连」输入即可。</div>';
+
+    const daemonSupported = daemon.supported !== false;
+    const daemonStatusText = !daemonSupported
+      ? '当前操作系统不支持 Windows 计划任务（可直接运行 scripts/start-desktop-relay.ps1）'
+      : daemon.installed
+        ? (daemon.running ? '🟢 已安装并正在后台常驻运行（关闭 Antigravity 后手机依然可连接与远程唤醒）' : '🟡 已安装开机自启，当前未运行')
+        : '⚪ 未安装开机常驻守护（关闭当前 Antigravity 窗口后桌面直连会断开）';
+
+    const devicesHtml = devices.length
+      ? devices.map((d) => {
+          const isAdmin = d.role !== 'member';
+          const lastSeen = d.lastSeenAt ? new Date(d.lastSeenAt).toLocaleString() : '未知';
+          return `
+            <div class="gn-mc-device-row">
+              <div class="gn-mc-device-info">
+                <div class="gn-mc-device-name">
+                  <span>${escWorkshopHtml(d.deviceName || d.deviceId)}</span>
+                  <span class="gn-mc-role-pill ${isAdmin ? 'is-admin' : ''}">${isAdmin ? '管理员' : '普通成员'}</span>
+                </div>
+                <div class="gn-mc-hint">ID: ${escWorkshopHtml(d.deviceId)} · 最近活跃: ${escWorkshopHtml(lastSeen)}</div>
+              </div>
+              <div class="gn-mc-device-actions">
+                <button type="button" class="gn-pill" data-ws-mc-role="${escWorkshopHtml(d.deviceId)}" data-next-role="${isAdmin ? 'member' : 'admin'}" ${disabledAttr}>${isAdmin ? '降为成员' : '设为管理员'}</button>
+                <button type="button" class="gn-pill" data-ws-mc-revoke="${escWorkshopHtml(d.deviceId)}" ${disabledAttr}>吊销</button>
+              </div>
+            </div>
+          `;
+        }).join('')
+      : '<div class="gn-mc-hint">暂无已配对的手机设备</div>';
+
+    return `
+      <div class="gn-mc-wrap">
+        <section class="gn-ws-card gn-mc-card">
+          <div class="gn-mc-card-head">
+            <div>
+              <div class="gn-ws-card-title">🖥️ 桌面直连总控（固定桥接端口）</div>
+              <div class="gn-mc-hint">由基米窝引擎内置托管，支持手机局域网直连、USB 转发与远程唤醒电脑</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="gn-mc-badge ${bBadge.cls}">${escWorkshopHtml(bBadge.label)}</span>
+              <button type="button" class="gn-pill" data-ws-mc-act="refresh" ${disabledAttr}>↻ 刷新</button>
+            </div>
+          </div>
+
+          ${bridge.error ? `<div class="gn-mc-err">⚠️ ${escWorkshopHtml(bridge.error)}</div>` : ''}
+
+          <div class="gn-ws-switches" style="margin-top:8px;">
+            <label class="gn-switch-row">
+              <span>启用桌面直连桥接</span>
+              <input type="checkbox" class="gn-switch" data-ws-mc-bool="bridgeEnabled" ${bridge.enabled !== false ? 'checked' : ''} ${disabledAttr} />
+            </label>
+            <label class="gn-switch-row">
+              <span>允许局域网设备直连 (0.0.0.0)</span>
+              <input type="checkbox" class="gn-switch" data-ws-mc-bool="lanEnabled" ${bridge.lanEnabled !== false ? 'checked' : ''} ${disabledAttr} />
+            </label>
+          </div>
+
+          <div class="gn-ws-row" style="margin-top:8px;">
+            <span>桥接端口</span>
+            <input type="text" data-ws-mc-input="bridgePort" value="${escWorkshopHtml(draft.bridgePort || String(bridge.port || 28016))}" placeholder="28016" style="max-width:110px;" />
+            <button type="button" class="gn-pill is-primary" data-ws-mc-act="save-bridge-port" ${disabledAttr}>应用端口</button>
+          </div>
+
+          <div style="margin-top:10px;">
+            <div class="gn-mc-sublabel">局域网直连地址（手机与电脑同 Wi-Fi 时自动优先使用）：</div>
+            <div class="gn-mc-url-list">${lanUrlsHtml}</div>
+          </div>
+
+          <div class="gn-mc-daemon-box">
+            <div class="gn-mc-sublabel">🛡️ 开机后台常驻守护（防重启或关闭 Antigravity 后断连）：</div>
+            <div class="gn-mc-hint" style="margin:4px 0 8px;">${escWorkshopHtml(daemonStatusText)}</div>
+            ${daemonSupported ? `
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                ${!daemon.installed
+                  ? `<button type="button" class="gn-pill is-primary" data-ws-mc-daemon="install" ${disabledAttr}>⚡ 一键安装并启动常驻守护</button>`
+                  : `
+                    ${!daemon.running ? `<button type="button" class="gn-pill is-primary" data-ws-mc-daemon="start" ${disabledAttr}>▶ 立即启动守护</button>` : `<button type="button" class="gn-pill" data-ws-mc-daemon="stop" ${disabledAttr}>■ 停止守护</button>`}
+                    <button type="button" class="gn-pill" data-ws-mc-daemon="install" ${disabledAttr}>↻ 重装/更新任务</button>
+                    <button type="button" class="gn-pill" data-ws-mc-daemon="uninstall" ${disabledAttr}>卸载守护</button>
+                  `}
+              </div>
+            ` : ''}
+          </div>
+        </section>
+
+        <section class="gn-ws-card gn-mc-card">
+          <div class="gn-mc-card-head">
+            <div>
+              <div class="gn-ws-card-title">🔗 手机快速配对</div>
+              <div class="gn-mc-hint">配对码 5 分钟内单次有效，连续输错 5 次自动作废</div>
+            </div>
+            <button type="button" class="gn-pill is-primary" data-ws-mc-act="pair-start" ${disabledAttr}>${pending === 'pair' ? '生成中...' : '✨ 生成 6 位配对码'}</button>
+          </div>
+          ${pairHtml}
+        </section>
+
+        <section class="gn-ws-card gn-mc-card">
+          <div class="gn-mc-card-head">
+            <div>
+              <div class="gn-ws-card-title">🌐 远程服务器零暴露中继（SSH 反向隧道）</div>
+              <div class="gn-mc-hint">出门在外无局域网时，通过自有云服务器 127.0.0.1 回环加密穿透，公网零暴露端口</div>
+            </div>
+            <span class="gn-mc-badge ${rBadge.cls}">${escWorkshopHtml(rBadge.label)}</span>
+          </div>
+
+          ${relay.error ? `<div class="gn-mc-err">⚠️ ${escWorkshopHtml(relay.error)}</div>` : ''}
+
+          <div class="gn-ws-switches" style="margin-top:8px;">
+            <label class="gn-switch-row">
+              <span>启用远程服务器中继</span>
+              <input type="checkbox" class="gn-switch" data-ws-mc-relay-enabled="1" ${relay.enabled ? 'checked' : ''} ${disabledAttr} />
+            </label>
+          </div>
+
+          <div class="gn-mc-form-grid">
+            <label class="gn-mc-field">
+              <span>服务器公网 IP / 域名</span>
+              <input type="text" data-ws-mc-input="host" value="${escWorkshopHtml(draft.host ?? relay.host ?? '')}" placeholder="例如 203.0.113.10 或 relay.example.com" />
+            </label>
+            <label class="gn-mc-field">
+              <span>SSH 端口</span>
+              <input type="text" data-ws-mc-input="port" value="${escWorkshopHtml(draft.port ?? String(relay.port || 22))}" placeholder="22" />
+            </label>
+            <label class="gn-mc-field">
+              <span>SSH 登录用户名</span>
+              <input type="text" data-ws-mc-input="username" value="${escWorkshopHtml(draft.username ?? relay.username ?? 'ubuntu')}" placeholder="ubuntu" />
+            </label>
+            <label class="gn-mc-field">
+              <span>远端回环端口</span>
+              <input type="text" data-ws-mc-input="remotePort" value="${escWorkshopHtml(draft.remotePort ?? String(relay.remotePort || 28016))}" placeholder="28016" />
+            </label>
+          </div>
+
+          <div class="gn-ws-row" style="margin-top:6px;">
+            <span>主机指纹</span>
+            <input type="text" data-ws-mc-input="hostFingerprint" value="${escWorkshopHtml(draft.hostFingerprint ?? relay.hostFingerprint ?? '')}" placeholder="SHA256:...（可点击右侧自动探测）" />
+            <button type="button" class="gn-pill" data-ws-mc-act="probe-fp" ${disabledAttr}>${pending === 'fp' ? '探测中...' : '🔍 自动获取指纹'}</button>
+          </div>
+
+          <div class="gn-mc-key-box">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <span class="gn-mc-sublabel">🔑 专用 Ed25519 中继密钥：${relay.hasPrivateKey ? '✅ 已就绪（私钥仅存本机安全目录）' : '⚪ 尚未生成'}</span>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button type="button" class="gn-pill" data-ws-mc-act="keygen" ${disabledAttr}>${relay.hasPrivateKey ? '↻ 重新生成密钥' : '🔑 一键生成专用密钥'}</button>
+                ${relay.deployCommand ? `<button type="button" class="gn-pill is-primary" data-ws-mc-copy="${escWorkshopHtml(relay.deployCommand)}">📋 复制服务器一键部署命令</button>` : ''}
+              </div>
+            </div>
+            ${relay.publicKey ? `
+              <div class="gn-mc-hint" style="margin-top:6px;">首次连接请把下方命令粘贴到远程 Linux 服务器终端执行一次（仅允许回环端口转发，最小权限）：</div>
+              <pre class="gn-mc-cmd-pre">${escWorkshopHtml(relay.deployCommand)}</pre>
+            ` : '<div class="gn-mc-hint" style="margin-top:4px;">先点击「一键生成专用密钥」，再复制生成的命令到云服务器执行即可完成免密安全授权。</div>'}
+          </div>
+
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;">
+            <button type="button" class="gn-pill is-primary" data-ws-mc-act="save-relay" ${disabledAttr}>${pending === 'save-relay' ? '保存并连接中...' : '💾 保存配置并连接隧道'}</button>
+            <button type="button" class="gn-pill" data-ws-mc-act="reconnect-relay" ${disabledAttr}>↻ 立即重连</button>
+            <button type="button" class="gn-pill" data-ws-mc-act="disconnect-relay" ${disabledAttr}>■ 断开隧道</button>
+          </div>
+        </section>
+
+        <section class="gn-ws-card gn-mc-card">
+          <div class="gn-mc-card-head">
+            <div>
+              <div class="gn-ws-card-title">📱 已配对手机设备（${devices.length}）</div>
+              <div class="gn-mc-hint">仅「管理员」角色可远程修改桌面规则、拉取中继配置或唤醒升级桌面 Antigravity</div>
+            </div>
+            ${devices.length ? `<button type="button" class="gn-pill" data-ws-mc-act="revoke-all" ${disabledAttr}>全部吊销</button>` : ''}
+          </div>
+          <div class="gn-mc-devices-list">${devicesHtml}</div>
+        </section>
       </div>
     `;
   }
 
   function render() {
     const root = getRoot();
-    root.classList.toggle('hidden', !state.open);
-    if (!state.open) return;
-    if (!state.config) {
-      root.innerHTML = '<div class="gn-ws-card">正在连接 Gemineko Hive 主题引擎...</div>';
+    if (!state.open) {
+      if (!root.classList.contains('hidden')) {
+        if (isReducedMotionPreferred() || typeof requestAnimationFrame !== 'function') {
+          root.classList.remove('is-entering', 'is-closing');
+          root.classList.add('hidden');
+        } else if (!root.classList.contains('is-closing')) {
+          root.classList.remove('is-entering');
+          root.classList.add('is-closing');
+          if (closeTransitionTimer) clearTimeout(closeTransitionTimer);
+          closeTransitionTimer = setTimeout(() => {
+            closeTransitionTimer = null;
+            if (!state.open) {
+              root.classList.add('hidden');
+              root.classList.remove('is-closing');
+            }
+          }, 230);
+        }
+      }
       return;
     }
+    if (closeTransitionTimer) {
+      clearTimeout(closeTransitionTimer);
+      closeTransitionTimer = null;
+    }
+    const wasClosed = root.classList.contains('hidden') || root.classList.contains('is-closing');
+    root.classList.remove('hidden', 'is-closing');
+    if (wasClosed && !isReducedMotionPreferred()) {
+      root.classList.add('is-entering');
+      void root.offsetWidth;
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => root.classList.remove('is-entering'));
+      } else {
+        root.classList.remove('is-entering');
+      }
+    }
+    if (!state.config) {
+      root.innerHTML = '<div class="gn-ws-card">正在连接 Gemineko Hive 主题引擎...</div>';
+      if (pendingFocusEntry) {
+        try { root.focus?.({ preventScroll: true }); } catch {}
+      }
+      return;
+    }
+    state.staggerPass = pendingCardStagger;
+    pendingCardStagger = false;
     const c = state.config;
     const copyrightText = escWorkshopHtml(state.brand?.copyrightLine || 'Powered by Gemineko Hive · by AEmbers (Code: MIT · Artwork: CC BY-NC-SA 4.0)');
     const repoUrl = escWorkshopHtml(state.brand?.repoUrl || 'https://github.com/AEmbers/gemineko-hive');
@@ -2261,26 +4360,37 @@ export function createThemeWorkshopController(deps) {
     const preserveSearchFocus = Boolean(activeEl && root.contains(activeEl) && activeEl.getAttribute?.('data-ws-widget-search') === '1');
     const prevSelStart = preserveSearchFocus ? activeEl.selectionStart : null;
     const prevSelEnd = preserveSearchFocus ? activeEl.selectionEnd : null;
+    const prevRenderedTab = root.getAttribute?.('data-ws-rendered-tab') || '';
+    const prevScrollTop = prevRenderedTab === state.tab
+      ? Math.max(Number(root.scrollTop || 0), Number(typeof window !== 'undefined' ? window.scrollY : 0) || 0)
+      : 0;
 
     const pendingAttr = state.actionPending ? 'disabled' : '';
     const confirmReset = state.confirmKey === 'reset';
-    const achDoneCount = Array.isArray(c.achievements?.unlocked) ? c.achievements.unlocked.length : (state.achievementsData?.unlocked?.length || 0);
-    root.innerHTML = `
-      <div class="gn-ws-head">
-        <div>
-          <div class="gn-ws-title" title="双击试试炼丹炉盲盒试妆 ⚗️">✦ Gemineko Hive · 高定光学主题引擎</div>
-          <div class="gn-ws-sub">社区主题热插拔 × 5 角色流光联动 × 一键打包投稿</div>
-        </div>
-        <div class="gn-ws-actions">
+    // 侧边栏模式已有顶部 #gemineko-toolbar 主导航卡片，仅在无顶栏的 embed=workshop 独立内嵌模式下渲染第二排 Tab 切换，避免双层重复导航
+    const hasOuterPrimaryNav = !isEmbedWorkshop && Boolean(typeof window !== 'undefined' && window.__GEMINEKO_SIDECAR_MODE__);
+    const wsTabsHtml = hasOuterPrimaryNav
+      ? ''
+      : `
           <div class="gn-ws-tabs">
             <button type="button" class="gn-tab-btn ${state.tab === 'store' ? 'is-active' : ''}" data-ws-tab="store">🏪 主题商店</button>
             <button type="button" class="gn-tab-btn ${state.tab === 'widgets' ? 'is-active' : ''}" data-ws-tab="widgets">🧩 控件商店</button>
             <button type="button" class="gn-tab-btn ${state.tab === 'workshop' ? 'is-active' : ''}" data-ws-tab="workshop">🎨 精细工坊</button>
-            <button type="button" class="gn-tab-btn ${state.tab === 'achievements' ? 'is-active' : ''}" data-ws-tab="achievements">🏆 成就 (${achDoneCount}/17)</button>
+            <button type="button" class="gn-tab-btn ${state.tab === 'telemetry' ? 'is-active' : ''}" data-ws-tab="telemetry">📊 观测台</button>
+            <button type="button" class="gn-tab-btn ${state.tab === 'mobile' ? 'is-active' : ''}" data-ws-tab="mobile">📱 手机互联</button>
           </div>
+      `;
+    root.innerHTML = `
+      <div class="gn-ws-head ${hasOuterPrimaryNav ? 'is-compact' : ''}">
+        <div>
+          <div class="gn-ws-title" title="双击试试炼丹炉盲盒试妆 ⚗️">${hasOuterPrimaryNav ? '✦ 开放光学主题引擎' : '✦ Gemineko Hive · 开放光学主题引擎'}</div>
+          ${hasOuterPrimaryNav ? '' : '<div class="gn-ws-sub">社区主题热插拔 × 5 角色流光联动 × 一键打包投稿</div>'}
+        </div>
+        <div class="gn-ws-actions">
+          ${wsTabsHtml}
           <button type="button" class="gn-pill" data-ws-act="toggle-enabled" ${pendingAttr}>${c.enabled ? '✅ 已启用' : '⚪ 已停用'}</button>
           <button type="button" class="gn-pill ${c.focusMode ? 'is-primary' : ''}" data-ws-act="toggle-focus" ${pendingAttr}>🧘 专注</button>
-          <button type="button" class="gn-pill ${c.privacyHideWorkspaces ? 'is-primary' : ''}" data-ws-act="toggle-privacy-ws" title="一键隐藏侧边栏所有工作区与对话列表，方便脱敏录屏（快捷键 Alt+Shift+H）" ${pendingAttr}>🙈 隐工作区</button>
+          <button type="button" class="gn-pill ${c.privacyHideWorkspaces ? 'is-primary' : ''}" data-ws-act="toggle-privacy-ws" title="一键替换为演示工作区与假会话，方便脱敏截图晒主题（快捷键 Alt+Shift+H）" ${pendingAttr}>🎭 脱敏演示</button>
           <button type="button" class="gn-pill" data-ws-act="reset" title="${confirmReset ? '再次点击确认恢复默认配置' : '恢复默认配置'}" style="${confirmReset ? 'border-color:#F87171;color:#FCA5A5;background:rgba(239,68,68,0.18);' : ''}" ${pendingAttr}>${confirmReset ? '⚠️ 确认重置？' : '↺'}</button>
           <button type="button" class="gn-pill" data-ws-act="close" title="收起面板返回蜂巢实况">${isEmbedWorkshop ? '✕' : '✕ 返回蜂巢'}</button>
         </div>
@@ -2297,7 +4407,7 @@ export function createThemeWorkshopController(deps) {
         </div>
       ` : ''}
 
-      ${state.tab === 'store' ? renderStoreTabHtml(c) : (state.tab === 'widgets' ? renderWidgetsTabHtml(c) : (state.tab === 'achievements' ? renderAchievementsTabHtml(c) : renderWorkshopTabHtml(c)))}
+      ${state.tab === 'store' ? renderStoreTabHtml(c) : (state.tab === 'widgets' ? renderWidgetsTabHtml(c) : (state.tab === 'telemetry' ? renderTelemetryTabHtml(c) : (state.tab === 'mobile' ? renderMobileConnectTabHtml() : renderWorkshopTabHtml(c))))}
 
       <div class="gn-store-footer">
         <span>${copyrightText}</span>
@@ -2308,6 +4418,18 @@ export function createThemeWorkshopController(deps) {
         </div>
       </div>
     `;
+    root.setAttribute?.('data-ws-rendered-tab', state.tab);
+    if (prevRenderedTab === state.tab && prevScrollTop > 0) {
+      root.scrollTop = prevScrollTop;
+      if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        try { window.scrollTo(0, prevScrollTop); } catch {}
+      }
+    } else if (prevRenderedTab && prevRenderedTab !== state.tab) {
+      root.scrollTop = 0;
+      if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        try { window.scrollTo(0, 0); } catch {}
+      }
+    }
 
     if (preserveSearchFocus) {
       const nextSearchInp = root.querySelector('[data-ws-widget-search="1"]');
@@ -2319,19 +4441,50 @@ export function createThemeWorkshopController(deps) {
           }
         } catch {}
       }
+    } else if (pendingFocusEntry) {
+      pendingFocusEntry = false;
+      moveFocusIntoWorkshop();
     }
 
+    syncOnboardingOverlay();
+
     root.onclick = (e) => {
+      if (onboardingFsm.getState().spotlightVisible) {
+        const hitPrimaryTarget = e.target.closest('[data-ws-preset], [data-ws-activate], [data-ws-tab="widgets"], [data-ws-tab="store"]');
+        if (hitPrimaryTarget) {
+          onboardingFsm.complete();
+        } else if (onboardingFsm.getState().hintVisible) {
+          onboardingFsm.dismissHint();
+        }
+      }
+      const collapseBtn = e.target.closest('[data-ws-collapse-toggle]');
+      if (collapseBtn) {
+        const gid = collapseBtn.getAttribute('data-ws-collapse-toggle');
+        if (gid) {
+          const nextCollapsed = !state.collapsedGroups[gid];
+          state.collapsedGroups[gid] = nextCollapsed;
+          const card = collapseBtn.closest('[data-ws-group]');
+          const panel = document.getElementById(`gn-ws-grp-${gid}`);
+          if (card) card.classList.toggle('is-collapsed', nextCollapsed);
+          if (panel) {
+            panel.classList.toggle('is-open', !nextCollapsed);
+            panel.setAttribute('aria-hidden', nextCollapsed ? 'true' : 'false');
+          }
+          collapseBtn.setAttribute('aria-expanded', nextCollapsed ? 'false' : 'true');
+          collapseBtn.setAttribute('title', nextCollapsed ? '展开此配置区块' : '折叠此配置区块');
+        }
+        return;
+      }
       const tabBtn = e.target.closest('[data-ws-tab]');
       if (tabBtn) {
-        state.tab = tabBtn.getAttribute('data-ws-tab') || 'store';
-        render();
-        deps.onWorkshopStateChange?.({ open: state.open, tab: state.tab });
+        const nextTab = tabBtn.getAttribute('data-ws-tab') || 'store';
+        setTab(nextTab);
         return;
       }
       const widgetFilterBtn = e.target.closest('[data-ws-widget-filter]');
       if (widgetFilterBtn) {
         state.widgetFilterSlot = widgetFilterBtn.getAttribute('data-ws-widget-filter') || 'all';
+        pendingCardStagger = true;
         render();
         return;
       }
@@ -2386,6 +4539,9 @@ export function createThemeWorkshopController(deps) {
         else if (act === 'toggle-privacy-ws') void savePatch({ privacyHideWorkspaces: !c.privacyHideWorkspaces });
         else if (act === 'pick-wp') void pickLocalWallpaper();
         else if (act === 'pick-wm') void pickLocalWatermark();
+        else if (act === 'pick-skin-dir') void pickCustomSkin('dir');
+        else if (act === 'pick-skin-file') void pickCustomSkin('file');
+        else if (act === 'reset-skin') void resetCustomSkin();
         else if (act === 'launch-mcp-studio') void launchMcpStudioChat();
         else if (act === 'focus-import') focusEngineCard('gn-engine-import-card');
         else if (act === 'focus-share') focusEngineCard('gn-engine-share-card');
@@ -2619,6 +4775,149 @@ export function createThemeWorkshopController(deps) {
             showWorkshopToast(`🎲 推理新形态抽卡：已切换「${pick.label}」`);
           });
         }
+        else if (act === 'tm-refresh') {
+          void loadTelemetry(true);
+        }
+        else if (act === 'tm-sync-quota') {
+          void triggerTelemetryQuotaSync();
+        }
+        else if (act === 'tm-gen-card') {
+          void generateTelemetryCard('download');
+        }
+        else if (act === 'tm-copy-card') {
+          void generateTelemetryCard('copy');
+        }
+        else if (act === 'tm-open-slot') {
+          state.widgetFilterSlot = 'telemetry-deck';
+          setTab('widgets');
+        }
+        return;
+      }
+      const mcCopyBtn = e.target.closest('[data-ws-mc-copy]');
+      if (mcCopyBtn) {
+        const text = mcCopyBtn.getAttribute('data-ws-mc-copy') || '';
+        void copyClipboardSafe(text).then((ok) => {
+          showWorkshopToast(ok ? '📋 已复制到剪贴板' : '复制失败，请手动选中复制', !ok);
+        });
+        return;
+      }
+      const mcDaemonBtn = e.target.closest('[data-ws-mc-daemon]');
+      if (mcDaemonBtn) {
+        const action = mcDaemonBtn.getAttribute('data-ws-mc-daemon');
+        void runMobileConnectAction(`daemon-${action}`, '/api/mobile-connect/daemon', { action }, {
+          toast: action === 'install'
+            ? '🛡️ 开机常驻守护已安装并启动，关闭桌面或重启也不会掉线啦'
+            : (action === 'uninstall' ? '已卸载开机常驻守护' : (action === 'start' ? '▶ 常驻守护已启动' : '■ 常驻守护已停止')),
+        });
+        return;
+      }
+      const mcRoleBtn = e.target.closest('[data-ws-mc-role]');
+      if (mcRoleBtn) {
+        const deviceId = mcRoleBtn.getAttribute('data-ws-mc-role');
+        const role = mcRoleBtn.getAttribute('data-next-role') || 'member';
+        void runMobileConnectAction(`role-${deviceId}`, '/api/mobile-connect/devices/role', { deviceId, role }, {
+          toast: `已将该设备角色切换为「${role === 'admin' ? '管理员' : '普通成员'}」`,
+        });
+        return;
+      }
+      const mcRevokeBtn = e.target.closest('[data-ws-mc-revoke]');
+      if (mcRevokeBtn) {
+        const deviceId = mcRevokeBtn.getAttribute('data-ws-mc-revoke');
+        void runMobileConnectAction(`revoke-${deviceId}`, '/api/mobile-connect/devices/revoke', { deviceId }, {
+          toast: '已吊销该手机设备的访问令牌',
+        });
+        return;
+      }
+      const mcActBtn = e.target.closest('[data-ws-mc-act]');
+      if (mcActBtn) {
+        const mcAct = mcActBtn.getAttribute('data-ws-mc-act');
+        if (mcAct === 'refresh') {
+          void loadMobileConnectStatus(false);
+        } else if (mcAct === 'save-bridge-port') {
+          const portVal = Number.parseInt(String(root.querySelector('[data-ws-mc-input="bridgePort"]')?.value || '28016'), 10);
+          if (!Number.isFinite(portVal) || portVal < 1 || portVal > 65535) {
+            showWorkshopToast('请输入 1~65535 之间的有效端口号', true);
+            return;
+          }
+          void runMobileConnectAction('save-port', '/api/mobile-connect/bridge/config', { bridgePort: portVal }, {
+            toast: `✅ 桌面直连桥接端口已更新为 ${portVal}`,
+          });
+        } else if (mcAct === 'pair-start') {
+          state.mobileConnectPending = 'pair';
+          render();
+          void deps.hostApi('/api/mobile-connect/pair/start', { method: 'POST', body: '{}' }).then((res) => {
+            if (res?.ok && res.code) {
+              state.mobilePairSession = res;
+              showWorkshopToast(`✨ 已生成 6 位配对码：${res.code}`);
+            } else {
+              showWorkshopToast(res?.error || '生成配对码失败', true);
+            }
+          }).catch((err) => {
+            showWorkshopToast(`生成配对码失败：${err?.message || err}`, true);
+          }).finally(() => {
+            state.mobileConnectPending = '';
+            render();
+          });
+        } else if (mcAct === 'probe-fp') {
+          const host = String(root.querySelector('[data-ws-mc-input="host"]')?.value || '').trim();
+          const port = Number.parseInt(String(root.querySelector('[data-ws-mc-input="port"]')?.value || '22'), 10) || 22;
+          state.mobileConnectPending = 'fp';
+          render();
+          void deps.hostApi('/api/mobile-connect/relay/fingerprint', {
+            method: 'POST',
+            body: JSON.stringify({ host, port }),
+          }).then((res) => {
+            if (res?.ok && res.fingerprint) {
+              state.mobileDraft.host = host;
+              state.mobileDraft.port = String(port);
+              state.mobileDraft.hostFingerprint = res.fingerprint;
+              showWorkshopToast(`🔍 已自动获取服务器指纹：${res.fingerprint}`);
+            } else {
+              showWorkshopToast(res?.error || '获取指纹失败', true);
+            }
+          }).catch((err) => {
+            showWorkshopToast(`获取指纹失败：${err?.message || err}`, true);
+          }).finally(() => {
+            state.mobileConnectPending = '';
+            render();
+          });
+        } else if (mcAct === 'keygen') {
+          const hasKey = Boolean(state.mobileConnect?.relay?.hasPrivateKey);
+          void runMobileConnectAction('keygen', '/api/mobile-connect/relay/keygen', { force: hasKey }, {
+            reload: false,
+            toast: '🔑 已生成专用 Ed25519 中继密钥，请复制下方命令到云服务器执行授权',
+          });
+        } else if (mcAct === 'save-relay') {
+          const host = String(root.querySelector('[data-ws-mc-input="host"]')?.value || '').trim();
+          const port = Number.parseInt(String(root.querySelector('[data-ws-mc-input="port"]')?.value || '22'), 10) || 22;
+          const username = String(root.querySelector('[data-ws-mc-input="username"]')?.value || 'ubuntu').trim() || 'ubuntu';
+          const remotePort = Number.parseInt(String(root.querySelector('[data-ws-mc-input="remotePort"]')?.value || '28016'), 10) || 28016;
+          const hostFingerprint = String(root.querySelector('[data-ws-mc-input="hostFingerprint"]')?.value || '').trim();
+          const enabledSwitch = root.querySelector('[data-ws-mc-relay-enabled="1"]');
+          const enabled = enabledSwitch ? Boolean(enabledSwitch.checked) : Boolean(host);
+          void runMobileConnectAction('save-relay', '/api/mobile-connect/relay/config', {
+            enabled: Boolean(enabled && host),
+            host,
+            port,
+            username,
+            remotePort,
+            hostFingerprint,
+          }, {
+            toast: host ? '💾 中继配置已保存并尝试建立隧道' : '💾 中继配置已清空并停用',
+          });
+        } else if (mcAct === 'reconnect-relay') {
+          void runMobileConnectAction('reconnect-relay', '/api/mobile-connect/relay/action', { action: 'reconnect' }, {
+            toast: '↻ 已触发 SSH 反向隧道重连',
+          });
+        } else if (mcAct === 'disconnect-relay') {
+          void runMobileConnectAction('disconnect-relay', '/api/mobile-connect/relay/action', { action: 'disconnect' }, {
+            toast: '■ 已断开 SSH 反向隧道',
+          });
+        } else if (mcAct === 'revoke-all') {
+          void runMobileConnectAction('revoke-all', '/api/mobile-connect/devices/revoke', { all: true }, {
+            toast: '已吊销全部手机设备的访问令牌',
+          });
+        }
         return;
       }
       const equipSkinBtn = e.target.closest('[data-ws-equip-skin]');
@@ -2638,23 +4937,14 @@ export function createThemeWorkshopController(deps) {
       if (dlSkinBtn) {
         const skinId = dlSkinBtn.getAttribute('data-ws-dl-skin') || '';
         showWorkshopToast(`正在下载皮肤包 ${skinId}...`);
-        void deps.hostApi('/api/skins/download', { method: 'POST', body: JSON.stringify({ skinId }) }).then((r) => {
-          if (state.achievementsData && r?.skins) state.achievementsData.skinsStatus = r.skins;
-          showWorkshopToast(r?.ok ? `🎉 皮肤包 ${skinId} 下载完成，可立即穿戴！` : `皮肤包下载失败：${r?.skin?.error || ''}`, !r?.ok);
-          render();
-        });
-        return;
-      }
-      const equipTitleBtn = e.target.closest('[data-ws-equip-title]');
-      if (equipTitleBtn) {
-        const activeTitle = equipTitleBtn.getAttribute('data-ws-equip-title') || '';
-        void deps.hostApi('/api/achievements/equip', { method: 'POST', body: JSON.stringify({ activeTitle }) }).then((r) => {
+        void deps.hostApi('/api/skins/download', { method: 'POST', body: JSON.stringify({ skinId, activate: true }) }).then((r) => {
+          if (r?.skins) state.skinsStatus = r.skins;
           if (r?.ok && r.config) {
             state.config = withLocalTypo(r.config);
             notifyHostTheme(state.config);
-            render();
-            showWorkshopToast(activeTitle ? `👑 已佩戴称号「${activeTitle}」` : '已卸下佩戴称号');
-          } else showWorkshopToast(r?.error || '称号切换失败', true);
+          }
+          showWorkshopToast(r?.ok ? `🎉 皮肤包 ${skinId} 下载完成并已自动穿戴！` : `皮肤包下载失败：${r?.skin?.error || ''}`, !r?.ok);
+          render();
         });
         return;
       }
@@ -2712,7 +5002,21 @@ export function createThemeWorkshopController(deps) {
       const dockSideBtn = e.target.closest('[data-ws-dock-side]');
       if (dockSideBtn) {
         const side = dockSideBtn.getAttribute('data-ws-dock-side') === 'right' ? 'right' : 'left';
-        const nextDock = writeLocalDock({ ...(c.dock || readLocalDock()), side });
+        const nextDock = writeLocalDock({ ...(c.dock || readLocalDock()), side, position: null });
+        void savePatch({ dock: nextDock });
+        return;
+      }
+      const dockLockBtn = e.target.closest('[data-ws-dock-lock]');
+      if (dockLockBtn) {
+        const curDock = normDockPrefs(c.dock || readLocalDock());
+        const nextDock = writeLocalDock({ ...curDock, locked: !curDock.locked });
+        void savePatch({ dock: nextDock });
+        return;
+      }
+      const dockResetBtn = e.target.closest('[data-ws-dock-reset]');
+      if (dockResetBtn) {
+        const curDock = normDockPrefs(c.dock || readLocalDock());
+        const nextDock = writeLocalDock({ ...curDock, position: null });
         void savePatch({ dock: nextDock });
         return;
       }
@@ -2735,6 +5039,11 @@ export function createThemeWorkshopController(deps) {
 
     root.oninput = (e) => {
       const target = e.target;
+      const mcField = target?.getAttribute?.('data-ws-mc-input');
+      if (mcField) {
+        state.mobileDraft[mcField] = String(target.value || '');
+        return;
+      }
       if (target?.getAttribute?.('data-ws-widget-search') === '1') {
         state.widgetSearchQuery = String(target.value || '');
         if (widgetSearchDebounceTimer) clearTimeout(widgetSearchDebounceTimer);
@@ -2793,6 +5102,41 @@ export function createThemeWorkshopController(deps) {
           }
         };
         reader.readAsText(target.files[0], 'utf8');
+        return;
+      }
+      const mcBoolKey = target.getAttribute('data-ws-mc-bool');
+      if (mcBoolKey) {
+        void runMobileConnectAction(`mc-${mcBoolKey}`, '/api/mobile-connect/bridge/config', {
+          [mcBoolKey]: Boolean(target.checked),
+        }, {
+          toast: mcBoolKey === 'bridgeEnabled'
+            ? (target.checked ? '✅ 已开启桌面直连桥接' : '⚪ 已停用桌面直连桥接')
+            : (target.checked ? '✅ 已允许局域网设备直连' : '🔒 已限制仅本机回环监听'),
+        });
+        return;
+      }
+      if (target.getAttribute('data-ws-mc-relay-enabled') === '1') {
+        const host = String(root.querySelector('[data-ws-mc-input="host"]')?.value || state.mobileDraft.host || '').trim();
+        const port = Number.parseInt(String(root.querySelector('[data-ws-mc-input="port"]')?.value || state.mobileDraft.port || '22'), 10) || 22;
+        const username = String(root.querySelector('[data-ws-mc-input="username"]')?.value || state.mobileDraft.username || 'ubuntu').trim() || 'ubuntu';
+        const remotePort = Number.parseInt(String(root.querySelector('[data-ws-mc-input="remotePort"]')?.value || state.mobileDraft.remotePort || '28016'), 10) || 28016;
+        const hostFingerprint = String(root.querySelector('[data-ws-mc-input="hostFingerprint"]')?.value || state.mobileDraft.hostFingerprint || '').trim();
+        const checked = Boolean(target.checked);
+        if (checked && !host) {
+          target.checked = false;
+          showWorkshopToast('请先填写远程服务器公网 IP / 域名后再启用中继', true);
+          return;
+        }
+        void runMobileConnectAction('toggle-relay', '/api/mobile-connect/relay/config', {
+          enabled: checked,
+          host,
+          port,
+          username,
+          remotePort,
+          hostFingerprint,
+        }, {
+          toast: checked ? '🌐 已启用远程服务器零暴露中继' : '⚪ 已停用远程服务器中继',
+        });
         return;
       }
       const field = target.getAttribute('data-ws-field');
@@ -2936,14 +5280,25 @@ export function createThemeWorkshopController(deps) {
   }
 
   function setTab(nextTab) {
-    const cleanTab = ALLOWED_TABS.has(String(nextTab || '').trim().toLowerCase())
-      ? String(nextTab).trim().toLowerCase()
-      : 'store';
+    const raw = String(nextTab || '').trim().toLowerCase();
+    const mapped = raw === 'achievements' ? 'widgets' : raw;
+    if (raw === 'achievements') {
+      state.widgetFilterSlot = 'character-skin';
+    }
+    const cleanTab = ALLOWED_TABS.has(mapped) ? mapped : 'store';
+    const tabChanged = state.tab !== cleanTab;
     state.tab = cleanTab;
     userClosedManually = false;
     if (!state.open) {
       setOpen(true);
     } else {
+      if (tabChanged) pendingCardStagger = true;
+      if (state.tab === 'telemetry') {
+        void loadTelemetry(false);
+      } else if (state.tab === 'mobile') {
+        void loadMobileConnectStatus(false);
+      }
+      syncTelemetryPolling();
       render();
       deps.onWorkshopStateChange?.({ open: state.open, tab: state.tab });
     }
@@ -2955,39 +5310,107 @@ export function createThemeWorkshopController(deps) {
       try { window.parent?.postMessage({ type: 'gemineko:close-workshop-modal' }, '*'); } catch {}
       return;
     }
+    const wasOpen = state.open;
     const next = Boolean(nextOpen);
     if (!next && opts.userAction) {
       userClosedManually = true;
     } else if (next) {
       userClosedManually = false;
     }
+    if (next && !wasOpen) {
+      captureFocusBeforeOpen();
+      pendingFocusEntry = true;
+      pendingCardStagger = true;
+      onboardingFsm.start();
+    }
     state.open = next;
+    const root = getRoot();
+    const isModal = Boolean(
+      isEmbedWorkshop
+      || opts.modal
+      || root.classList.contains('is-modal')
+      || (typeof document !== 'undefined' && document.documentElement?.getAttribute('data-gn-ws-modal') === '1'),
+    );
+    root.setAttribute('aria-modal', isModal ? 'true' : 'false');
+    if (next && !wasOpen && isModal) {
+      lockBackgroundScroll();
+    } else if (!next && wasOpen) {
+      unlockBackgroundScroll();
+      cleanupOnboardingRuntime();
+    }
     const btn = document.getElementById('gn-workshop-toggle-btn');
     if (btn) btn.classList.toggle('is-active', state.open);
     if (state.open && (!state.config || !state.registry.length)) {
       void loadConfig();
     }
+    if (state.open && state.tab === 'telemetry') {
+      void loadTelemetry(false);
+    } else if (state.open && state.tab === 'mobile') {
+      void loadMobileConnectStatus(false);
+    }
+    syncTelemetryPolling();
     render();
+    if (!next && wasOpen) {
+      restoreFocus();
+    }
     deps.onWorkshopStateChange?.({ open: state.open, tab: state.tab });
   }
 
   if (typeof window !== 'undefined') {
     window.addEventListener('message', (ev) => {
       const msg = ev?.data;
-      if (msg && msg.type === 'gemineko:open-workshop') {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'gemineko:open-workshop' || msg.type === 'gemineko:switch-tab') {
         if (msg.tab === 'hive') {
           setOpen(false);
         } else {
           setTab(msg.tab || 'store');
         }
+      } else if (msg.type === 'gemineko:open-telemetry' || msg.type === 'gemineko:open-telemetry-archive') {
+        setTab('telemetry');
       }
     });
-    if (isEmbedWorkshop) {
+    if (!keydownTrapBound) {
+      keydownTrapBound = true;
       window.addEventListener('keydown', (ev) => {
+        if (!state.open) return;
+        if (ev.key === 'Tab') {
+          trapFocus(ev);
+          return;
+        }
         if (ev.key === 'Escape' && !ev.isComposing) {
-          try { window.parent?.postMessage({ type: 'gemineko:close-workshop-modal' }, '*'); } catch {}
+          if (onboardingFsm.getState().spotlightVisible) {
+            ev.preventDefault();
+            onboardingFsm.skip();
+            return;
+          }
+          if (isEmbedWorkshop) {
+            try { window.parent?.postMessage({ type: 'gemineko:close-workshop-modal' }, '*'); } catch {}
+          } else {
+            const rootEl = document.getElementById('gn-theme-workshop');
+            if (rootEl && (rootEl.contains(document.activeElement) || rootEl.getAttribute('aria-modal') === 'true')) {
+              ev.preventDefault();
+              setOpen(false, { userAction: true });
+            }
+          }
         }
       });
+    }
+  }
+
+  function applyHostNavigationEvent(ev) {
+    if (ev.type === 'open-telemetry-archive') {
+      setTab('telemetry');
+      return;
+    }
+    if (ev.tab === 'hive') {
+      setOpen(false);
+    } else if (ev.tab === 'achievements') {
+      setTab('achievements');
+    } else if (ev.tab && ALLOWED_TABS.has(ev.tab)) {
+      setTab(ev.tab);
+    } else {
+      setOpen(true);
     }
   }
 
@@ -2998,31 +5421,16 @@ export function createThemeWorkshopController(deps) {
         const prev = state.lastEventSeq;
         state.lastEventSeq = data.seq;
         const ev = data.latest;
+        const isNavEvt = (ev.type === 'open-workshop' || ev.type === 'open-telemetry-archive') && ev.source === 'host';
         if (prev > 0) {
           if (ev.type === 'hive-poke-burst' && ev.source === 'host') {
             deps.sidecarBanner('💥 主对话区捅了基米窝！5 位哈基米全员集结欢呼喵~');
-          } else if (ev.type === 'open-workshop' && ev.source === 'host') {
-            if (ev.tab === 'hive') {
-              setOpen(false);
-            } else if (ev.tab && ALLOWED_TABS.has(ev.tab)) {
-              setTab(ev.tab);
-            } else {
-              setOpen(true);
-            }
+          } else if (isNavEvt) {
+            applyHostNavigationEvent(ev);
           }
-        } else if (
-          ev.type === 'open-workshop' &&
-          ev.source === 'host' &&
-          (!ev.ts || (Date.now() - Number(ev.ts)) <= 10000)
-        ) {
+        } else if (isNavEvt && (!ev.ts || (Date.now() - Number(ev.ts)) <= 10000)) {
           // 首次挂载 iframe 时，自动消费主窗口 10 秒内发出的跳转指令，防止新开侧栏被忽略
-          if (ev.tab === 'hive') {
-            setOpen(false);
-          } else if (ev.tab && ALLOWED_TABS.has(ev.tab)) {
-            setTab(ev.tab);
-          } else {
-            setOpen(true);
-          }
+          applyHostNavigationEvent(ev);
         }
       }
     } catch {}
@@ -3072,9 +5480,11 @@ export function createThemeWorkshopController(deps) {
     isOpen: () => state.open,
     getTab: () => state.tab,
     hasUserClosed: () => userClosedManually,
+    getOnboardingState: () => onboardingFsm.getState(),
     setOpen,
     setTab,
     toggle: () => setOpen(!state.open, { userAction: true }),
+    destroy: cleanupOnboardingRuntime,
     loadConfig,
     pollEvents,
     triggerSidecarEgg,

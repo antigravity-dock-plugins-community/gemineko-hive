@@ -7,7 +7,7 @@
  * 4. 原子化持久化配置存储。
  */
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -17,6 +17,15 @@ import {
   ALLOWED_ACHIEVEMENT_IDS,
 } from './achievement-catalog.mjs';
 import { sanitizeThemePack } from './theme-store.mjs';
+import {
+  ATMOSPHERE_PACK_TO_PRESET,
+  CHARACTER_SKIN_ID_TO_PACK,
+  CHARACTER_SKIN_PACK_TO_ID,
+  normalizeTelemetryDeckPackId,
+  PRESET_TO_ATMOSPHERE_PACK,
+  WALLPAPER_MODE_TO_PACK,
+  WALLPAPER_PACK_TO_MODE,
+} from './widget-store.mjs';
 
 export const ALLOWED_PRESETS = new Set([
   'auto',
@@ -271,7 +280,7 @@ export const ALLOWED_WALLPAPER_MODES = new Set([
   ...Object.keys(ACHIEVEMENT_WALLPAPERS),
   'custom',
 ]);
-export const ALLOWED_VOICE_SKINS = new Set(Object.keys(ACHIEVEMENT_SKINS));
+export const ALLOWED_VOICE_SKINS = new Set([...Object.keys(ACHIEVEMENT_SKINS), 'custom']);
 export const ALLOWED_VOICE_ROLES = new Set(['neon', 'hydrogen', 'carbon', 'claude', 'gpt']);
 export const ALLOWED_STARTUP_STYLES = new Set(['starlight-sketch', 'custom-video']);
 
@@ -692,6 +701,10 @@ export const DEFAULT_HOST_THEME_CONFIG = {
     'ask-stage': 'official-as-ponder-stage',
     'startup-stage': 'official-ss-starlight-sketch',
     'voice-pack': 'official-vp-full-cast',
+    'telemetry-deck': 'official-td-holo-cone',
+    'character-skin': 'official-skin-default',
+    'stage-wallpaper': 'native',
+    'theme-atmosphere': 'native',
   },
   lightCrystalStyle: 'liquid',
   askStageEnabled: true,
@@ -746,6 +759,8 @@ export const DEFAULT_HOST_THEME_CONFIG = {
     catSize: 100,
     badgeScale: 120,
     sidecarAvatarSize: 64,
+    locked: false,
+    position: null,
   },
   easterEggs: {
     soundEnabled: true,
@@ -770,6 +785,8 @@ export const DEFAULT_HOST_THEME_CONFIG = {
     lastRole: 'neon',
     activeSkin: 'default',
     activeTitle: '',
+    customSkinDir: '',
+    customSkinFilePath: '',
   },
   achievements: {
     unlocked: [],
@@ -799,6 +816,63 @@ function clampNumber(val, min, max, fallback) {
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, n));
+}
+
+function clampInt(val, min, max, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  const r = Math.min(max, Math.max(min, Math.round(n)));
+  return r === 0 ? 0 : r;
+}
+
+/**
+ * 归一化 Dock 自定义拖动锚点位置；显式传入 null 或 anchor='default' 时返回 null。
+ * @param {any} rawPos
+ */
+export function normalizeDockPosition(rawPos) {
+  if (!rawPos || typeof rawPos !== 'object' || Array.isArray(rawPos)) {
+    return null;
+  }
+  const anchor = rawPos.anchor === 'composer'
+    ? 'composer'
+    : (rawPos.anchor === 'viewport' ? 'viewport' : 'default');
+  if (anchor === 'default') {
+    return null;
+  }
+  return {
+    anchor,
+    offsetX: clampInt(rawPos.offsetX, -4000, 4000, 0),
+    offsetY: clampInt(rawPos.offsetY, -4000, 4000, 0),
+    edgeX: rawPos.edgeX === 'right' ? 'right' : 'left',
+    edgeY: rawPos.edgeY === 'top' ? 'top' : 'bottom',
+    marginX: clampInt(rawPos.marginX, 0, 4000, 0),
+    marginY: clampInt(rawPos.marginY, 0, 4000, 0),
+  };
+}
+
+/**
+ * 归一化 Dock 停靠配置，保留 locked 与 position；仅当 patch 未传 position（undefined）时继承 base.position。
+ * @param {any} raw
+ * @param {any} [base]
+ */
+export function normalizeDockConfig(raw, base = DEFAULT_HOST_THEME_CONFIG.dock) {
+  const d = raw && typeof raw === 'object' ? raw : {};
+  const b = base && typeof base === 'object' ? base : DEFAULT_HOST_THEME_CONFIG.dock;
+  const side = ALLOWED_DOCK_SIDES.has(d.side)
+    ? d.side
+    : (ALLOWED_DOCK_SIDES.has(b.side) ? b.side : 'left');
+  const locked = typeof d.locked === 'boolean' ? d.locked : Boolean(b.locked);
+  const position = d.position !== undefined
+    ? normalizeDockPosition(d.position)
+    : normalizeDockPosition(b.position);
+  return {
+    side,
+    catSize: clampInt(d.catSize, 52, 140, clampInt(b.catSize, 52, 140, 100)),
+    badgeScale: clampInt(d.badgeScale, 85, 150, clampInt(b.badgeScale, 85, 150, 120)),
+    sidecarAvatarSize: clampInt(d.sidecarAvatarSize, 44, 112, clampInt(b.sidecarAvatarSize, 44, 112, 64)),
+    locked,
+    position,
+  };
 }
 
 function asBool(val, fallback) {
@@ -891,6 +965,75 @@ export function validateWatermarkImagePath(rawPath) {
     return { ok: false, path: '', error: '角落水印仅支持透明/静态图片格式（PNG/WebP/GIF/AVIF/JPG）' };
   }
   return check;
+}
+
+/**
+ * 校验本地自定义立绘皮肤单张图片路径（仅放行静态/动图，拒绝视频、UNC 及目录穿越）。
+ * @param {string} rawPath
+ */
+export function validateSkinImagePath(rawPath) {
+  const check = validateWallpaperFilePath(rawPath);
+  if (!check.ok) return check;
+  if (check.isVideo) {
+    return { ok: false, path: '', error: '自定义立绘贴图仅支持图片格式（PNG/WebP/GIF/AVIF/JPG）' };
+  }
+  return check;
+}
+
+/**
+ * 校验本地自定义立绘皮肤目录路径（拒绝 UNC、设备前缀、相对路径、.. 遍历与受保护凭据目录）。
+ * @param {string} rawPath
+ * @returns {{ ok: boolean, path: string, error?: string }}
+ */
+export function validateSkinDirPath(rawPath) {
+  const trimmed = String(rawPath || '').trim().replace(/^["']+|["']+$/g, '');
+  if (!trimmed) {
+    return { ok: false, path: '', error: '立绘皮肤目录路径为空' };
+  }
+  if (trimmed.startsWith('\\\\') || trimmed.startsWith('//')) {
+    return { ok: false, path: '', error: '安全限制：拒绝 UNC 网络路径或设备路径' };
+  }
+  if (/[\0<>|?*]/.test(trimmed)) {
+    return { ok: false, path: '', error: '目录路径包含非法字符' };
+  }
+  if (!path.isAbsolute(trimmed)) {
+    return { ok: false, path: '', error: '自定义立绘目录必须使用本机绝对路径' };
+  }
+  const normalized = path.normalize(trimmed);
+  const segs = normalized.split(/[\\/]+/).filter(Boolean).map((s) => s.toLowerCase());
+  if (segs.includes('..')) {
+    return { ok: false, path: '', error: '安全限制：禁止目录穿越路径' };
+  }
+  let real = normalized;
+  try {
+    if (!existsSync(normalized)) {
+      return { ok: false, path: '', error: '指定的立绘目录不存在' };
+    }
+    real = realpathSync(normalized);
+  } catch (err) {
+    return { ok: false, path: '', error: err?.message || '无法访问立绘目录' };
+  }
+  const realLow = real.toLowerCase().replace(/\\/g, '/');
+  const blockedPatterns = [
+    '/.ssh/',
+    '/.aws/',
+    '/.gnupg/',
+    '/.gemini/antigravity/',
+    '/appdata/roaming/antigravity/',
+    '/windows/system32/',
+  ];
+  if (blockedPatterns.some((pat) => realLow.includes(pat))) {
+    return { ok: false, path: '', error: '安全限制：禁止读取受保护系统或凭据目录' };
+  }
+  try {
+    const st = statSync(real);
+    if (!st.isDirectory()) {
+      return { ok: false, path: '', error: '目标路径不是目录' };
+    }
+    return { ok: true, path: real };
+  } catch (err) {
+    return { ok: false, path: '', error: err?.message || '读取立绘目录元信息失败' };
+  }
 }
 
 /**
@@ -1039,9 +1182,7 @@ export function sanitizeHostThemeConfig(raw, base = DEFAULT_HOST_THEME_CONFIG) {
   const bTypo = b.typography || DEFAULT_HOST_THEME_CONFIG.typography;
   const srcDock = src.dock && typeof src.dock === 'object' ? src.dock : {};
   const bDock = b.dock || DEFAULT_HOST_THEME_CONFIG.dock;
-  const dockSide = ALLOWED_DOCK_SIDES.has(srcDock.side)
-    ? srcDock.side
-    : (ALLOWED_DOCK_SIDES.has(bDock.side) ? bDock.side : 'left');
+  const normalizedDock = normalizeDockConfig(srcDock, bDock);
   const srcEggs = src.easterEggs && typeof src.easterEggs === 'object' ? src.easterEggs : {};
   const bEggs = b.easterEggs || DEFAULT_HOST_THEME_CONFIG.easterEggs;
   const srcStartup = src.startup && typeof src.startup === 'object' ? src.startup : {};
@@ -1094,9 +1235,23 @@ export function sanitizeHostThemeConfig(raw, base = DEFAULT_HOST_THEME_CONFIG) {
   const lastRole = ALLOWED_VOICE_ROLES.has(srcVoice.lastRole)
     ? srcVoice.lastRole
     : (ALLOWED_VOICE_ROLES.has(bVoice.lastRole) ? bVoice.lastRole : 'neon');
-  const activeSkin = ALLOWED_VOICE_SKINS.has(srcVoice.activeSkin)
+  let activeSkin = ALLOWED_VOICE_SKINS.has(srcVoice.activeSkin)
     ? srcVoice.activeSkin
     : (ALLOWED_VOICE_SKINS.has(bVoice.activeSkin) ? bVoice.activeSkin : 'default');
+  let customSkinDir = typeof srcVoice.customSkinDir === 'string'
+    ? srcVoice.customSkinDir.trim()
+    : (typeof bVoice.customSkinDir === 'string' ? bVoice.customSkinDir.trim() : '');
+  if (customSkinDir) {
+    const dirCheck = validateSkinDirPath(customSkinDir);
+    customSkinDir = dirCheck.ok ? dirCheck.path : '';
+  }
+  let customSkinFilePath = typeof srcVoice.customSkinFilePath === 'string'
+    ? srcVoice.customSkinFilePath.trim()
+    : (typeof bVoice.customSkinFilePath === 'string' ? bVoice.customSkinFilePath.trim() : '');
+  if (customSkinFilePath) {
+    const fileCheck = validateSkinImagePath(customSkinFilePath);
+    customSkinFilePath = fileCheck.ok ? fileCheck.path : '';
+  }
   const activeTitle = (typeof srcVoice.activeTitle === 'string'
     ? srcVoice.activeTitle
     : (typeof bVoice.activeTitle === 'string' ? bVoice.activeTitle : ''))
@@ -1175,6 +1330,10 @@ export function sanitizeHostThemeConfig(raw, base = DEFAULT_HOST_THEME_CONFIG) {
     'ask-stage': pickSlotPack('ask-stage'),
     'startup-stage': pickSlotPack('startup-stage'),
     'voice-pack': pickSlotPack('voice-pack'),
+    'telemetry-deck': normalizeTelemetryDeckPackId(pickSlotPack('telemetry-deck')),
+    'character-skin': pickSlotPack('character-skin'),
+    'stage-wallpaper': pickSlotPack('stage-wallpaper'),
+    'theme-atmosphere': pickSlotPack('theme-atmosphere'),
   };
   // 历史字段与单控件包槽位双向平滑联动（仅当显式传旧字段且未显式传对应槽位时反推）
   const rcLegacyToPack = {
@@ -1268,6 +1427,50 @@ export function sanitizeHostThemeConfig(raw, base = DEFAULT_HOST_THEME_CONFIG) {
     }
   }
 
+  // 开放立绘皮肤控件槽位 <-> voice.activeSkin 双向平滑联动
+  if (typeof srcSlots['character-skin'] === 'string') {
+    const mappedSkin = CHARACTER_SKIN_PACK_TO_ID[widgetSlots['character-skin']];
+    if (mappedSkin && ALLOWED_VOICE_SKINS.has(mappedSkin)) {
+      activeSkin = mappedSkin;
+    }
+  } else if (typeof srcVoice.activeSkin === 'string' && CHARACTER_SKIN_ID_TO_PACK[activeSkin]) {
+    widgetSlots['character-skin'] = CHARACTER_SKIN_ID_TO_PACK[activeSkin];
+  }
+  if (activeSkin === 'custom' && !customSkinDir && !customSkinFilePath) {
+    // 自定义本地皮肤尚未配置目录或单图时安全回退默认，但允许用户保留槽位标记待选路径
+    activeSkin = 'default';
+    if (widgetSlots['character-skin'] === 'official-skin-custom' && typeof srcSlots['character-skin'] !== 'string') {
+      widgetSlots['character-skin'] = 'official-skin-default';
+    }
+  }
+
+  // 开放壁纸控件槽位 <-> wallpaper.mode 双向平滑联动
+  if (typeof srcSlots['stage-wallpaper'] === 'string') {
+    const mappedWpMode = WALLPAPER_PACK_TO_MODE[widgetSlots['stage-wallpaper']];
+    if (mappedWpMode && ALLOWED_WALLPAPER_MODES.has(mappedWpMode)) {
+      wpMode = (mappedWpMode === 'custom' && !wpPath) ? 'off' : mappedWpMode;
+    }
+  } else if (typeof srcWp.mode === 'string' && WALLPAPER_MODE_TO_PACK[wpMode]) {
+    widgetSlots['stage-wallpaper'] = WALLPAPER_MODE_TO_PACK[wpMode];
+  }
+
+  // 专属配色氛围控件槽位 <-> preset 双向平滑联动
+  let syncedPreset = preset;
+  if (typeof srcSlots['theme-atmosphere'] === 'string') {
+    const atId = widgetSlots['theme-atmosphere'];
+    if (ATMOSPHERE_PACK_TO_PRESET[atId]) {
+      syncedPreset = ATMOSPHERE_PACK_TO_PRESET[atId];
+    } else if (atId === 'native' && Object.prototype.hasOwnProperty.call(ACHIEVEMENT_PRESETS, syncedPreset)) {
+      syncedPreset = 'auto';
+    }
+  } else if (typeof src.preset === 'string') {
+    if (PRESET_TO_ATMOSPHERE_PACK[syncedPreset]) {
+      widgetSlots['theme-atmosphere'] = PRESET_TO_ATMOSPHERE_PACK[syncedPreset];
+    } else {
+      widgetSlots['theme-atmosphere'] = 'native';
+    }
+  }
+
   let safeActiveThemePack;
   if (src.activeThemePack && typeof src.activeThemePack === 'object' && typeof src.activeThemePack.id === 'string') {
     const sanitizedPackRes = sanitizeThemePack(src.activeThemePack, { allowOfficial: true });
@@ -1278,7 +1481,7 @@ export function sanitizeHostThemeConfig(raw, base = DEFAULT_HOST_THEME_CONFIG) {
 
   return {
     enabled: asBool(src.enabled, asBool(b.enabled, true)),
-    preset,
+    preset: syncedPreset,
     activeThemePackId,
     ...(safeActiveThemePack ? { activeThemePack: safeActiveThemePack } : {}),
     widgetSlots,
@@ -1339,12 +1542,7 @@ export function sanitizeHostThemeConfig(raw, base = DEFAULT_HOST_THEME_CONFIG) {
       sidecarFontSize: Math.round(clampNumber(srcTypo.sidecarFontSize, 11, 22, bTypo.sidecarFontSize ?? 14)),
       hostFontScale: Math.round(clampNumber(srcTypo.hostFontScale, 85, 135, bTypo.hostFontScale ?? 100)),
     },
-    dock: {
-      side: dockSide,
-      catSize: Math.round(clampNumber(srcDock.catSize, 52, 140, bDock.catSize ?? 100)),
-      badgeScale: Math.round(clampNumber(srcDock.badgeScale, 85, 150, bDock.badgeScale ?? 120)),
-      sidecarAvatarSize: Math.round(clampNumber(srcDock.sidecarAvatarSize, 44, 112, bDock.sidecarAvatarSize ?? 64)),
-    },
+    dock: normalizedDock,
     easterEggs: {
       soundEnabled: unifiedVoiceEnabled,
       unlocked: Array.from(unlockedSet),
@@ -1381,6 +1579,8 @@ export function sanitizeHostThemeConfig(raw, base = DEFAULT_HOST_THEME_CONFIG) {
       lastRole,
       activeSkin,
       activeTitle,
+      customSkinDir,
+      customSkinFilePath,
     },
     achievements: {
       unlocked: Array.from(achUnlockedSet),
@@ -1447,14 +1647,41 @@ export function createThemeConfigStore(customPath) {
   }
 
   let current = load();
+  let saveSeq = 0;
 
   function save(nextConfig) {
     const dir = path.dirname(filePath);
     mkdirSync(dir, { recursive: true });
     const { activeThemePack: _runtimePack, activeWidgetPacks: _runtimeWidgets, ...persistable } = nextConfig || {};
-    const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-    writeFileSync(tmp, JSON.stringify(persistable, null, 2), 'utf8');
-    renameSync(tmp, filePath);
+    const payload = JSON.stringify(persistable, null, 2);
+    saveSeq += 1;
+    const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${saveSeq}`;
+    writeFileSync(tmp, payload, 'utf8');
+    let renamed = false;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        renameSync(tmp, filePath);
+        renamed = true;
+        break;
+      } catch (err) {
+        lastErr = err;
+        const code = err && typeof err === 'object' ? err.code : '';
+        if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') {
+          break;
+        }
+      }
+    }
+    if (!renamed) {
+      try {
+        // Windows 杀软/索引瞬时锁住目标文件时退回直接覆盖写入并清理临时文件
+        writeFileSync(filePath, payload, 'utf8');
+      } catch {
+        try { unlinkSync(tmp); } catch {}
+        throw lastErr;
+      }
+      try { unlinkSync(tmp); } catch {}
+    }
     current = persistable;
     return current;
   }

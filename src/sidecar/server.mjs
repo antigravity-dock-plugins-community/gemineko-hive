@@ -31,6 +31,8 @@ import {
   ROLE_PALETTES,
   THEME_PRESETS,
   createThemeConfigStore,
+  validateSkinDirPath,
+  validateSkinImagePath,
   validateStartupVideoPath,
   validateWallpaperFilePath,
   validateWatermarkImagePath,
@@ -40,8 +42,9 @@ import {
   ACHIEVEMENT_PRESETS,
   ACHIEVEMENT_SKINS,
   ACHIEVEMENT_WALLPAPERS,
+  ALLOWED_ACHIEVEMENT_IDS,
+  SECRET_VOICE_LINES,
   collectUnlockedRewards,
-  evaluateAchievements,
 } from '../theme/achievement-catalog.mjs';
 import {
   VOICE_FESTIVAL_DATES,
@@ -64,6 +67,9 @@ import {
   compileFreshStartupPreviewData,
 } from './dev-hot-reload.mjs';
 import { createGithubPulseService } from './github-pulse.mjs';
+import { createMobileBridge, isLoopbackAddress } from './mobile-bridge.mjs';
+import { createMobileConnectManager } from './mobile-connect-manager.mjs';
+import { createTelemetryAggregator } from '../telemetry/telemetry-aggregator.mjs';
 
 const execFileAsync = promisify(execFile);
 const PY_RESIZE_APNG = String.raw`
@@ -149,11 +155,11 @@ const NATIVE_STATIC_TYPES = {
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, X-Sidecar-Token',
+  'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, X-Sidecar-Token, Authorization, Range',
 };
 
-const ALLOWED_SPRITE_PACKS = new Set(['heroic']);
+const ALLOWED_SPRITE_PACKS = new Set(['heroic', 'holo']);
 
 function safeTokenCompare(a, b) {
   const ba = Buffer.from(String(a || ''), 'utf8');
@@ -163,32 +169,55 @@ function safeTokenCompare(a, b) {
 }
 
 /**
- * 查找所有可能包含 brain/ 的 appData 目录（优先使用 ANTIGRAVITY_EXECUTABLE_DATA_DIR）。
+ * 查找所有可能包含 appData（如 bin/、brain/）的候选目录。
  * @param {string[]} [overrideAppDataDirs]
  */
-function findAppDataDirs(overrideAppDataDirs) {
+function findCandidateAppDataDirs(overrideAppDataDirs) {
   if (Array.isArray(overrideAppDataDirs) && overrideAppDataDirs.length) {
-    return overrideAppDataDirs.map((d) => path.resolve(d)).filter((d) => fs.existsSync(path.join(d, 'brain')));
+    return overrideAppDataDirs.map((d) => path.resolve(d));
   }
+  const envAppData = typeof process.env.ANTIGRAVITY_APP_DATA_DIR === 'string' ? process.env.ANTIGRAVITY_APP_DATA_DIR.trim() : '';
+  const out = [];
+  const seen = new Set();
+  const pushDir = (dir) => {
+    if (!dir) return;
+    const resolved = path.resolve(dir);
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    out.push(resolved);
+  };
+
   const envData = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
   if (envData) {
     for (let d = path.resolve(envData); d !== path.dirname(d); d = path.dirname(d)) {
       if (path.basename(d) === 'sidecar_data') {
-        const appData = path.dirname(d);
-        if (fs.existsSync(path.join(appData, 'brain'))) return [appData];
+        pushDir(path.dirname(d));
         break;
       }
     }
   }
+  if (envAppData) {
+    pushDir(envAppData);
+  }
   const root = path.join(os.homedir(), '.gemini');
-  if (!fs.existsSync(root)) return [];
-  const out = [];
-  for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
-    if (!ent.isDirectory()) continue;
-    const candidate = path.join(root, ent.name);
-    if (fs.existsSync(path.join(candidate, 'brain'))) out.push(candidate);
+  if (fs.existsSync(root)) {
+    for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const candidate = path.join(root, ent.name);
+      if (fs.existsSync(path.join(candidate, 'brain')) || fs.existsSync(path.join(candidate, 'bin'))) {
+        pushDir(candidate);
+      }
+    }
   }
   return out;
+}
+
+/**
+ * 查找所有可能包含 brain/ 的 appData 目录（优先使用 ANTIGRAVITY_EXECUTABLE_DATA_DIR）。
+ * @param {string[]} [overrideAppDataDirs]
+ */
+function findAppDataDirs(overrideAppDataDirs) {
+  return findCandidateAppDataDirs(overrideAppDataDirs).filter((d) => fs.existsSync(path.join(d, 'brain')));
 }
 
 /**
@@ -317,18 +346,93 @@ function readReadOnlySwarmSnapshot(requestedConv, overrideAppDataDirs) {
   return enriched;
 }
 
+const DEFAULT_MAX_JSON_BODY_BYTES = 1024 * 1024;
+
+function createPayloadTooLargeError(maxBytes) {
+  const err = new Error(`Request body exceeds limit of ${maxBytes} bytes`);
+  err.code = 'PAYLOAD_TOO_LARGE';
+  err.statusCode = 413;
+  err.limit = maxBytes;
+  return err;
+}
+
 /**
- * 读取 POST 请求体 JSON。
+ * 读取 POST/PUT 请求体 JSON，带严格字节大小上限保护（防免鉴权大包 OOM）。
+ * 超限时立即暂停流并抛出 statusCode=413 错误。
+ * @param {import('node:http').IncomingMessage} req
+ * @param {number} [maxBytes=1048576]
  */
-async function readJsonBody(req) {
-  const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
-  if (!chunks.length) return {};
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  } catch {
-    return {};
+export function readJsonBody(req, maxBytes = DEFAULT_MAX_JSON_BODY_BYTES) {
+  const limit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : DEFAULT_MAX_JSON_BODY_BYTES;
+  const contentLength = Number(req?.headers?.['content-length']);
+  if (Number.isFinite(contentLength) && contentLength > limit) {
+    req?.pause?.();
+    return Promise.reject(createPayloadTooLargeError(limit));
   }
+
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.off?.('data', onData);
+      req.off?.('end', onEnd);
+      req.off?.('error', onError);
+      req.off?.('aborted', onAborted);
+    };
+
+    const onData = (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > limit) {
+        settled = true;
+        chunks.length = 0;
+        cleanup();
+        req.pause?.();
+        reject(createPayloadTooLargeError(limit));
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (!chunks.length) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        resolve({});
+      }
+    };
+
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      cleanup();
+      reject(err);
+    };
+
+    const onAborted = () => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      cleanup();
+      resolve({});
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+  });
 }
 
 /**
@@ -388,6 +492,41 @@ function renderStandaloneFallbackHtml(sideToken) {
 </html>`;
 }
 
+/**
+ * 判定当前 Sidecar 实例是否允许自动连接桌面 CDP 注入主窗口。
+ * 规则：
+ * 1. 显式传入 enableCdp: true / false 时严格按入参执行；
+ * 2. 未显式指定时，若运行在 Node 测试上下文（NODE_TEST_CONTEXT）或传入了非默认沙盒 runtimeEndpointPath，
+ *    默认禁用 CDP，防止自动化测试或临时实例劫持用户真实 Antigravity 主窗口导致关闭后裂图。
+ * @param {Record<string, any>} [options]
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {boolean}
+ */
+function resolveDefaultRuntimeEndpointPath() {
+  const envData = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const baseDir = envData
+    ? path.resolve(envData)
+    : path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'gemineko-hive');
+  return path.join(baseDir, 'runtime-endpoint.json');
+}
+
+export function shouldEnableCdpInjector(options = {}, env = process.env) {
+  if (options?.enableCdp === false) return false;
+  if (options?.enableCdp === true) return true;
+  if (env && typeof env.NODE_TEST_CONTEXT === 'string' && env.NODE_TEST_CONTEXT.trim()) {
+    return false;
+  }
+  if (options?.runtimeEndpointPath) {
+    const resolved = path.resolve(String(options.runtimeEndpointPath));
+    const defaultPath = path.resolve(resolveDefaultRuntimeEndpointPath());
+    const samePath = process.platform === 'win32'
+      ? resolved.toLowerCase() === defaultPath.toLowerCase()
+      : resolved === defaultPath;
+    if (!samePath) return false;
+  }
+  return true;
+}
+
 export async function createHiveSidecarServer(options = {}) {
   const managedByAgyDock = Boolean(options.managedByAgyDock);
   let hostAsarMod = null;
@@ -445,6 +584,13 @@ export async function createHiveSidecarServer(options = {}) {
     10,
   );
   const listenPort = options.port !== undefined ? Number(options.port) : Number.isFinite(envPort) ? envPort : 0;
+  const envMobileLan = String(process.env.GEMINEKO_MOBILE_LAN || '').trim().toLowerCase();
+  const lanRequested = options.enableMobileLan === true || envMobileLan === '1' || envMobileLan === 'true';
+  const bindHost = typeof options.bindHost === 'string' && options.bindHost.trim()
+    ? options.bindHost.trim()
+    : (lanRequested ? '0.0.0.0' : '127.0.0.1');
+  const lanBound = bindHost === '0.0.0.0' || bindHost === '::' || (bindHost !== '127.0.0.1' && bindHost !== '::1' && bindHost !== 'localhost');
+  let actualPort = listenPort;
 
   let logoDataUri = '';
   if (fs.existsSync(logoPngPath)) {
@@ -472,7 +618,7 @@ export async function createHiveSidecarServer(options = {}) {
   let cdpInjector = null;
   let hostOverlayEnabled = true;
   let nativePatchAutoHealed = false;
-  if (options.autoHealNativePatch !== false) {
+  const runNativePatchAutoHeal = () => {
     try {
       const nativeSt = getNativePatchStatus({
         swarmDir: swarmPaths.swarmBoardDir,
@@ -492,6 +638,10 @@ export async function createHiveSidecarServer(options = {}) {
     } catch {
       /* 自愈失败不阻断 Sidecar 启动 */
     }
+  };
+  // 测试显式要求同步自愈时保持同步契约；生产启动延后至监听端口与名片落盘之后异步执行，缩短冷启首屏等待
+  if (options.autoHealNativePatch === true) {
+    runNativePatchAutoHeal();
   }
 
   const BACKEND_CORE_FILES = [
@@ -500,6 +650,9 @@ export async function createHiveSidecarServer(options = {}) {
     path.join(REPO_ROOT, 'src', 'sidecar', 'asset-pack-manager.mjs'),
     path.join(REPO_ROOT, 'src', 'sidecar', 'dev-hot-reload.mjs'),
     path.join(REPO_ROOT, 'src', 'sidecar', 'github-pulse.mjs'),
+    path.join(REPO_ROOT, 'src', 'sidecar', 'desktop-live.mjs'),
+    path.join(REPO_ROOT, 'src', 'sidecar', 'mobile-bridge.mjs'),
+    path.join(REPO_ROOT, 'src', 'sidecar', 'mobile-connect-manager.mjs'),
     path.join(REPO_ROOT, 'src', 'sidecar', 'self-updater.mjs'),
     path.join(REPO_ROOT, 'src', 'activity-tracker.mjs'),
     path.join(REPO_ROOT, 'src', 'host-asar-patcher.mjs'),
@@ -514,6 +667,7 @@ export async function createHiveSidecarServer(options = {}) {
     path.join(REPO_ROOT, 'src', 'theme', 'quota-context-monitor.mjs'),
     path.join(REPO_ROOT, 'src', 'theme', 'achievement-catalog.mjs'),
     path.join(REPO_ROOT, 'src', 'theme', 'voice-catalog.mjs'),
+    path.join(REPO_ROOT, 'src', 'telemetry', 'telemetry-aggregator.mjs'),
   ];
   function computeBackendFingerprint() {
     return BACKEND_CORE_FILES.map((fp) => {
@@ -547,8 +701,24 @@ export async function createHiveSidecarServer(options = {}) {
     return { scheduled: true, hasRestartHandler: Boolean(handler) };
   }
 
+  // 限制同源 SSE 并发槽位（远低于 Chromium HTTP/1.1 每源 6 连接上限），杜绝图片/API 饿死裂图
+  const MAX_HOST_SSE_CLIENTS = 2;
+  const MAX_SIDECAR_SSE_CLIENTS = 1;
   const sseClients = new Set();
   const sidecarVoiceSseClients = new Set();
+  function evictExcessSseClients(clientSet, maxAllowed) {
+    while (clientSet.size >= maxAllowed) {
+      const oldest = clientSet.values().next().value;
+      if (!oldest) break;
+      clientSet.delete(oldest);
+      try {
+        if (!oldest.destroyed && !oldest.writableEnded) {
+          oldest.write('event: superseded\ndata: {"reason":"max-clients"}\n\n');
+          oldest.end();
+        }
+      } catch {}
+    }
+  }
   function writeSseFrame(clientSet, frame) {
     for (const client of Array.from(clientSet)) {
       if (client.destroyed || client.writableEnded) {
@@ -576,9 +746,11 @@ export async function createHiveSidecarServer(options = {}) {
     broadcastSse('voice-claim', { clientId, at: Date.now() });
     sendJson(res, 200, { ok: true, clientId });
   }
+  let mobileBridge = null;
   let writeColdStartupCache = () => {};
   function broadcastThemeConfig(cfg) {
     broadcastSse('theme-config', cfg);
+    try { mobileBridge?.notifyDesktopConfigChange(cfg); } catch {}
     try { writeColdStartupCache(cfg); } catch {}
     if (cdpInjector) {
       cdpInjector.pushThemeConfig(cfg).catch(() => {});
@@ -586,6 +758,7 @@ export async function createHiveSidecarServer(options = {}) {
   }
   function broadcastThemeEvent(evt) {
     broadcastSse('theme-event', evt);
+    try { mobileBridge?.notifyDesktopEvent(evt); } catch {}
     if (cdpInjector) {
       cdpInjector.pushThemeEvent(evt).catch(() => {});
     }
@@ -627,6 +800,35 @@ export async function createHiveSidecarServer(options = {}) {
     fetchImpl: options.fetchImpl,
     disableNetwork: options.disableNetwork,
   });
+  const telemetryAggregator = createTelemetryAggregator({
+    resolveBrainDirs: () => {
+      if (typeof options.brainDir === 'string' && options.brainDir.trim()) {
+        return [path.resolve(options.brainDir)];
+      }
+      if (Array.isArray(options.brainDirs) && options.brainDirs.length) {
+        return options.brainDirs.map((d) => path.resolve(d));
+      }
+      return findAppDataDirs(options.appDataDirs).map((d) => path.join(d, 'brain'));
+    },
+    quotaSnapshotPath: options.quotaSnapshotPath,
+    cacheTtlMs: options.telemetryCacheTtlMs,
+  });
+  let telemetryWarmTimer = null;
+  let telemetryWarmJob = null;
+  const autoWarmTelemetryAllowed =
+    options.autoWarmTelemetry === true ||
+    (options.autoWarmTelemetry !== false && options.port === undefined && !process.env.NODE_TEST_CONTEXT);
+  if (autoWarmTelemetryAllowed) {
+    telemetryWarmTimer = setTimeout(() => {
+      telemetryWarmTimer = null;
+      try {
+        telemetryWarmJob = telemetryAggregator.warmUpAsync({ batchSize: 6 });
+      } catch {
+        /* 后台预热异常不阻断主循环 */
+      }
+    }, 1500);
+    telemetryWarmTimer.unref?.();
+  }
   const githubPulse = createGithubPulseService({
     cachePath: options.githubCachePath,
     currentVersion: options.currentVersion || BRAND_META.version,
@@ -723,6 +925,56 @@ export async function createHiveSidecarServer(options = {}) {
   ) {
     void assetPackManager.ensureVoicePackDownloaded().catch(() => {});
   }
+  const resolveServerClientIp = typeof options.resolveClientIp === 'function'
+    ? options.resolveClientIp
+    : (req) => req?.socket?.remoteAddress || '';
+  const mobileAssetsDir = options.mobileAssetsDir
+    ? path.resolve(options.mobileAssetsDir)
+    : path.join(REPO_ROOT, 'assets');
+  const defaultProductionMobileStorePath = (!options.mobileStorePath && !options.themeConfigPath)
+    ? path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'gemineko-hive', 'mobile-bridge-state.json')
+    : options.mobileStorePath;
+  let mobileConnectManager = null;
+  mobileBridge = createMobileBridge({
+    themeStore,
+    packManager,
+    widgetPackManager,
+    getEnrichedThemeConfig,
+    broadcastThemeConfig,
+    getLiveActivity: () => findActiveConversationActivity(findAppDataDirs(options.appDataDirs), Date.now()),
+    getSwarmSnapshot: (convId = '') => readReadOnlySwarmSnapshot(convId, options.appDataDirs),
+    getQuotaOverview: () => telemetryAggregator.getOverview({})?.quota || null,
+    getAppDataDirs: () => findAppDataDirs(options.appDataDirs),
+    getCandidateAppDataDirs: () => findCandidateAppDataDirs(options.appDataDirs),
+    getActiveConversationId: () => options.activeConversationId || '',
+    fetchImpl: options.fetchImpl,
+    disableNetwork: options.disableNetwork === true,
+    desktopLiveOptions: options.desktopLiveOptions,
+    desktopControlOptions: options.desktopControlOptions,
+    getPort: () => mobileConnectManager?.getEffectiveBridgePort?.() || actualPort,
+    isLanBound: () => (mobileConnectManager ? mobileConnectManager.isEffectiveLanBound() : lanBound),
+    serverVersion: options.currentVersion || BRAND_META.version,
+    assetsDir: mobileAssetsDir,
+    voicePackDir: options.voicePackDir !== undefined ? options.voicePackDir : assetPackManager.voicePackDir,
+    storePath: defaultProductionMobileStorePath,
+    resolveClientIp: resolveServerClientIp,
+    readJsonBody,
+    ...(options.mobileBridgeOptions && typeof options.mobileBridgeOptions === 'object'
+      ? options.mobileBridgeOptions
+      : {}),
+  });
+  mobileConnectManager = createMobileConnectManager({
+    managedByAgyDock,
+    repoRoot: REPO_ROOT,
+    mobileBridge,
+    getFallbackPort: () => actualPort,
+    isFallbackLanBound: () => lanBound,
+    getServerVersion: () => options.currentVersion || BRAND_META.version,
+    fetchFn: options.fetchImpl,
+    ...(options.mobileConnectOptions && typeof options.mobileConnectOptions === 'object'
+      ? options.mobileConnectOptions
+      : {}),
+  });
   const themeEvents = { seq: 0, latest: null };
   let reportedHostScheme = '';
   const spriteCacheDir = options.spriteCacheDir
@@ -769,7 +1021,11 @@ export async function createHiveSidecarServer(options = {}) {
       const memHit = getMemCachedSprite(memKey);
       if (memHit) return memHit.cache === 'master' ? memHit : { ...memHit, cache: 'hit' };
     }
-    if (q === '512' || fileName.startsWith('home-star-gem-') || (q === '1024' && rawSkinTag === 'pack:heroic')) {
+    if (
+      q === '512' ||
+      fileName.startsWith('home-star-gem-') ||
+      (q === '1024' && (rawSkinTag === 'pack:heroic' || rawSkinTag === 'pack:holo'))
+    ) {
       const entry = { buf: fs.readFileSync(absFile), quality: q === '1024' ? '1024' : '512', cache: 'master' };
       if (memKey) setMemCachedSprite(memKey, entry);
       return entry;
@@ -1027,6 +1283,48 @@ export async function createHiveSidecarServer(options = {}) {
     });
   }
 
+  /**
+   * 弹出本机系统目录选择对话框挑选自定义角色立绘目录（仅 Windows 支持，超时保护）。
+   */
+  function openNativeFolderDialog(title, validator) {
+    if (process.platform !== 'win32') {
+      return Promise.resolve({ ok: false, canceled: true, error: '当前系统请直接填写本机目录绝对路径' });
+    }
+    const safeTitle = String(title || '').replace(/'/g, "''");
+    const psScript = [
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$d = New-Object System.Windows.Forms.FolderBrowserDialog',
+      `$d.Description = '${safeTitle}'`,
+      '$d.ShowNewFolderButton = $false',
+      '$r = $d.ShowDialog()',
+      "if ($r -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }",
+    ].join('; ');
+    return new Promise((resolve) => {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-STA', '-Command', psScript],
+        { timeout: 60_000, windowsHide: true },
+        (err, stdout) => {
+          if (err) {
+            resolve({ ok: false, canceled: true, error: err.message });
+            return;
+          }
+          const chosen = String(stdout || '').trim();
+          if (!chosen) {
+            resolve({ ok: true, canceled: true, dirPath: '' });
+            return;
+          }
+          const check = validator(chosen);
+          resolve(
+            check.ok
+              ? { ok: true, canceled: false, dirPath: check.path, ...check }
+              : { ok: false, canceled: false, error: check.error },
+          );
+        },
+      );
+    });
+  }
+
   function handleWatermarkImageStream(res) {
     const cfg = themeStore.get();
     if (!cfg?.watermark?.customFilePath) {
@@ -1159,14 +1457,43 @@ export async function createHiveSidecarServer(options = {}) {
     const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = urlObj.pathname;
 
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204, CORS_HEADERS);
-      res.end();
+    if (pathname.startsWith('/api/mobile/')) {
+      await mobileBridge.handleRequest(req, res, urlObj);
       return;
     }
 
-    if (req.method === 'GET' && pathname === '/healthz') {
-      sendJson(res, 200, { ok: true, plugin: 'gemineko-hive', version: BRAND_META.version, sidecar: 'hive_board' });
+    if (pathname === '/healthz') {
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, CORS_HEADERS);
+        res.end();
+        return;
+      }
+      if (req.method === 'GET') {
+        sendJson(res, 200, {
+          ok: true,
+          plugin: 'gemineko-hive',
+          version: BRAND_META.version,
+          sidecar: 'hive_board',
+          acpTunnelSupported: true,
+        });
+        return;
+      }
+    }
+
+    // LAN 模式下严防非回环设备访问任何桌面 Sidecar 路由（含 /、/index.html、/api/host-bootstrap.js 等）泄露桌面全权限 token
+    const remoteAddr = resolveServerClientIp(req);
+    if (!isLoopbackAddress(remoteAddr)) {
+      res.writeHead(403, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(JSON.stringify({ ok: false, error: 'Desktop Sidecar routes require loopback access' }));
+      return;
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, CORS_HEADERS);
+      res.end();
       return;
     }
 
@@ -1324,6 +1651,32 @@ export async function createHiveSidecarServer(options = {}) {
     // 精灵 PNG 图片路由（支持成就皮肤热切换 ?skin=...，禁止路径穿越；缺失动作精灵自动回退默认精灵）
     if (req.method === 'GET' && pathname.startsWith('/gemineko-sprites/')) {
       const fileName = pathname.slice('/gemineko-sprites/'.length);
+      const holoDirectMatch = /^holo\/(neon|hydrogen|carbon|claude|gpt)\.png$/i.exec(fileName);
+      if (holoDirectMatch) {
+        const reqRole = holoDirectMatch[1].toLowerCase();
+        const holoDir = path.join(swarmPaths.spritesSourceDir, 'holo');
+        const directFile = path.join(holoDir, `${reqRole}.png`);
+        const fallbackFile = path.join(holoDir, 'neon.png');
+        const hitDirect = fs.existsSync(directFile);
+        const absHolo = hitDirect ? directFile : (fs.existsSync(fallbackFile) ? fallbackFile : '');
+        if (!absHolo) {
+          res.writeHead(404, { ...CORS_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Holo sprite not found');
+          return;
+        }
+        const resolved = await resolveTieredSpriteBuffer(absHolo, path.basename(absHolo), '512', 'pack:holo');
+        res.writeHead(200, {
+          ...CORS_HEADERS,
+          'Content-Type': 'image/png',
+          'Cache-Control': hitDirect ? 'public, max-age=300' : 'no-cache',
+          'X-Gemineko-Sprite-Quality': resolved.quality,
+          'X-Gemineko-Sprite-Cache': resolved.cache,
+          'X-Gemineko-Sprite-Pack': 'holo',
+          ...(!hitDirect ? { 'X-Gemineko-Fallback': '1' } : {}),
+        });
+        res.end(resolved.buf);
+        return;
+      }
       if (!/^[a-z0-9_-]+\.png$/i.test(fileName)) {
         res.writeHead(400, { ...CORS_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('Invalid sprite name');
@@ -1364,29 +1717,113 @@ export async function createHiveSidecarServer(options = {}) {
       let isFallback = false;
 
       if (requestedPack && !isEggAsset) {
-        const packDir = path.join(swarmPaths.spritesSourceDir, requestedPack);
-        const roleActMatch = /^(neon|hydrogen|carbon|claude|gpt)-([a-z0-9_-]+)\.png$/i.exec(fileName);
-        const reqRole = roleActMatch ? roleActMatch[1].toLowerCase() : '';
-        const reqAct = roleActMatch ? roleActMatch[2].toLowerCase() : '';
-        const directPackFile = path.join(packDir, fileName);
-        const roleHeroicFile = reqRole ? path.join(packDir, `${reqRole}-heroic.png`) : '';
-        const neonActFile = reqAct ? path.join(packDir, `neon-${reqAct}.png`) : '';
-        const neonIdleFile = path.join(packDir, 'neon-idle.png');
-        if (fs.existsSync(directPackFile)) {
-          absFile = directPackFile;
-          packHit = requestedPack;
-        } else if (roleHeroicFile && fs.existsSync(roleHeroicFile)) {
-          absFile = roleHeroicFile;
-          packHit = requestedPack;
-          isFallback = true;
-        } else if (neonActFile && fs.existsSync(neonActFile)) {
-          absFile = neonActFile;
-          packHit = requestedPack;
-          isFallback = true;
-        } else if (fs.existsSync(neonIdleFile)) {
-          absFile = neonIdleFile;
-          packHit = requestedPack;
-          isFallback = true;
+        if (requestedPack === 'holo') {
+          const holoDir = path.join(swarmPaths.spritesSourceDir, 'holo');
+          const roleMatch = /^(neon|hydrogen|carbon|claude|gpt)(?:-[a-z0-9_-]+)?\.png$/i.exec(fileName);
+          const reqRole = roleMatch ? roleMatch[1].toLowerCase() : 'neon';
+          const directRoleFile = path.join(holoDir, `${reqRole}.png`);
+          const fallbackNeonFile = path.join(holoDir, 'neon.png');
+          if (fs.existsSync(directRoleFile)) {
+            absFile = directRoleFile;
+            packHit = 'holo';
+          } else if (fs.existsSync(fallbackNeonFile)) {
+            absFile = fallbackNeonFile;
+            packHit = 'holo';
+            isFallback = true;
+          }
+        } else {
+          const packDir = path.join(swarmPaths.spritesSourceDir, requestedPack);
+          const roleActMatch = /^(neon|hydrogen|carbon|claude|gpt)-([a-z0-9_-]+)\.png$/i.exec(fileName);
+          const reqRole = roleActMatch ? roleActMatch[1].toLowerCase() : '';
+          const reqAct = roleActMatch ? roleActMatch[2].toLowerCase() : '';
+          const directPackFile = path.join(packDir, fileName);
+          const roleHeroicFile = reqRole ? path.join(packDir, `${reqRole}-heroic.png`) : '';
+          const neonActFile = reqAct ? path.join(packDir, `neon-${reqAct}.png`) : '';
+          const neonIdleFile = path.join(packDir, 'neon-idle.png');
+          if (fs.existsSync(directPackFile)) {
+            absFile = directPackFile;
+            packHit = requestedPack;
+          } else if (roleHeroicFile && fs.existsSync(roleHeroicFile)) {
+            absFile = roleHeroicFile;
+            packHit = requestedPack;
+            isFallback = true;
+          } else if (neonActFile && fs.existsSync(neonActFile)) {
+            absFile = neonActFile;
+            packHit = requestedPack;
+            isFallback = true;
+          } else if (fs.existsSync(neonIdleFile)) {
+            absFile = neonIdleFile;
+            packHit = requestedPack;
+            isFallback = true;
+          }
+        }
+      }
+
+      if (!absFile && !isEggAsset && requestedSkin === 'custom') {
+        const curCfg = themeStore.get();
+        const customDirRaw = String(curCfg?.voice?.customSkinDir || '').trim();
+        const customFileRaw = String(curCfg?.voice?.customSkinFilePath || '').trim();
+        const SKIN_EXTS = ['.png', '.webp', '.jpg', '.jpeg', '.gif', '.avif'];
+
+        if (customDirRaw) {
+          const dirCheck = validateSkinDirPath(customDirRaw);
+          if (dirCheck.ok) {
+            const baseDir = dirCheck.path;
+            const stem = path.parse(fileName).name;
+            const roleMatch = /^(neon|hydrogen|carbon|claude|gpt)-/i.exec(fileName);
+            const reqRole = roleMatch ? roleMatch[1].toLowerCase() : '';
+            const candidates = [];
+            for (const ext of SKIN_EXTS) {
+              candidates.push(path.join(baseDir, `${stem}${ext}`));
+            }
+            if (reqRole) {
+              for (const baseName of [`${reqRole}-thinking`, `${reqRole}-idle`, reqRole]) {
+                for (const ext of SKIN_EXTS) {
+                  candidates.push(path.join(baseDir, `${baseName}${ext}`));
+                }
+              }
+            }
+            for (const cand of candidates) {
+              if (!fs.existsSync(cand)) continue;
+              try {
+                const realCand = fs.realpathSync(cand);
+                if (!realCand.startsWith(baseDir + path.sep)) continue;
+                if (fs.statSync(realCand).isFile()) {
+                  absFile = realCand;
+                  skinHit = { skin: 'custom', absPath: realCand };
+                  isFallback = path.basename(realCand).toLowerCase() !== fileName.toLowerCase();
+                  break;
+                }
+              } catch {}
+            }
+            if (!absFile) {
+              try {
+                const entries = fs.readdirSync(baseDir).sort((a, b) => a.localeCompare(b));
+                for (const name of entries) {
+                  const ext = path.extname(name).toLowerCase();
+                  if (!SKIN_EXTS.includes(ext)) continue;
+                  const cand = path.join(baseDir, name);
+                  const realCand = fs.realpathSync(cand);
+                  if (!realCand.startsWith(baseDir + path.sep)) continue;
+                  if (fs.statSync(realCand).isFile()) {
+                    absFile = realCand;
+                    skinHit = { skin: 'custom', absPath: realCand };
+                    isFallback = true;
+                    break;
+                  }
+                }
+              } catch {}
+            }
+          }
+        }
+
+        if (!absFile && customFileRaw) {
+          const fileCheck = validateSkinImagePath(customFileRaw);
+          if (fileCheck.ok) {
+            absFile = fileCheck.path;
+            skinHit = { skin: 'custom', absPath: fileCheck.path };
+            isFallback = true;
+          }
         }
       }
 
@@ -1421,6 +1858,25 @@ export async function createHiveSidecarServer(options = {}) {
         res.end(fs.readFileSync(absFile));
         return;
       }
+      const customExt = path.extname(absFile).toLowerCase();
+      if (skinHit?.skin === 'custom' && customExt !== '.png') {
+        const CUSTOM_SKIN_MIME_MAP = {
+          '.webp': 'image/webp',
+          '.jpg': 'image/jpeg',
+          '.jpeg': 'image/jpeg',
+          '.gif': 'image/gif',
+          '.avif': 'image/avif',
+        };
+        res.writeHead(200, {
+          ...CORS_HEADERS,
+          'Content-Type': CUSTOM_SKIN_MIME_MAP[customExt] || 'image/png',
+          'Cache-Control': 'no-cache',
+          'X-Gemineko-Sprite-Skin': 'custom',
+          ...(isFallback ? { 'X-Gemineko-Fallback': '1' } : {}),
+        });
+        res.end(fs.readFileSync(absFile));
+        return;
+      }
       const rawQ = String(urlObj.searchParams.get('q') || themeStore.get()?.spriteQuality || '1024');
       const requestedQ = ALLOWED_SPRITE_QUALITIES.has(rawQ) ? rawQ : '1024';
       const cacheScopeTag = packHit ? `pack:${packHit}` : (skinHit ? skinHit.skin : 'default');
@@ -1433,7 +1889,7 @@ export async function createHiveSidecarServer(options = {}) {
       res.writeHead(200, {
         ...CORS_HEADERS,
         'Content-Type': 'image/png',
-        'Cache-Control': isFallback ? 'no-cache' : 'public, max-age=300',
+        'Cache-Control': isFallback || skinHit?.skin === 'custom' ? 'no-cache' : 'public, max-age=300',
         'X-Gemineko-Sprite-Quality': resolved.quality,
         'X-Gemineko-Sprite-Cache': resolved.cache,
         ...(packHit ? { 'X-Gemineko-Sprite-Pack': packHit } : {}),
@@ -1473,6 +1929,67 @@ export async function createHiveSidecarServer(options = {}) {
         },
         spriteBaseUrl: `${origin}/gemineko-sprites`,
       });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/telemetry/overview') {
+      if (!verifyAuth(req, urlObj)) {
+        sendJson(res, 403, { ok: false, error: 'Missing or invalid X-Sidecar-Token' });
+        return;
+      }
+      const preferredConvId = String(urlObj.searchParams.get('conversationId') || '').trim();
+      const forceRefresh = urlObj.searchParams.get('refresh') === '1';
+      const overview = telemetryAggregator.getOverview({
+        conversationId: preferredConvId,
+        forceRefresh,
+      });
+      sendJson(res, 200, overview);
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/telemetry/daily') {
+      if (!verifyAuth(req, urlObj)) {
+        sendJson(res, 403, { ok: false, error: 'Missing or invalid X-Sidecar-Token' });
+        return;
+      }
+      const rawDays = Number(urlObj.searchParams.get('days') || '30');
+      const days = Number.isFinite(rawDays) && rawDays > 0 ? Math.min(180, Math.max(1, Math.round(rawDays))) : 30;
+      const forceRefresh = urlObj.searchParams.get('refresh') === '1';
+      const daily = telemetryAggregator.getDaily({ days, forceRefresh });
+      sendJson(res, 200, daily);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/desktop/live-stream-chunk') {
+      if (!verifyAuth(req)) {
+        sendJson(res, 403, { ok: false, error: 'Missing or invalid X-Sidecar-Token' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const pubRes = mobileBridge?.desktopLive?.publishLivePreview?.(body) || { ok: false, delivered: 0 };
+      sendJson(res, 200, pubRes);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/desktop/side-question/sync') {
+      if (!verifyAuth(req)) {
+        sendJson(res, 403, { ok: false, error: 'Missing or invalid X-Sidecar-Token' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const syncRes = mobileBridge?.desktopLive?.syncSideQuestionFromHost?.(body) || { ok: false, pendingSends: [] };
+      sendJson(res, 200, syncRes);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/telemetry/quota-snapshot') {
+      if (!verifyAuth(req)) {
+        sendJson(res, 403, { ok: false, error: 'Missing or invalid X-Sidecar-Token' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const saveRes = telemetryAggregator.saveQuotaSnapshot(body);
+      sendJson(res, saveRes.ok ? 200 : 400, saveRes);
       return;
     }
 
@@ -1600,11 +2117,146 @@ export async function createHiveSidecarServer(options = {}) {
     }
 
     if (req.method === 'GET' && pathname === '/api/skins/status') {
+      const curCfg = themeStore.get();
       sendJson(res, 200, {
         ok: true,
         skins: assetPackManager.getSkinsStatus(),
-        activeSkin: themeStore.get()?.voice?.activeSkin || 'default',
+        activeSkin: curCfg?.voice?.activeSkin || 'default',
+        customSkinDir: curCfg?.voice?.customSkinDir || '',
+        customSkinFilePath: curCfg?.voice?.customSkinFilePath || '',
       });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/skins/pick') {
+      if (!verifyAuth(req)) {
+        sendJson(res, 403, { ok: false, error: 'Missing or invalid X-Sidecar-Token' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const curCfg = themeStore.get();
+      if (body?.reset === true) {
+        const nextCfg = getEnrichedThemeConfig(
+          themeStore.update({
+            voice: {
+              ...(curCfg?.voice || {}),
+              activeSkin: 'default',
+              customSkinDir: '',
+              customSkinFilePath: '',
+            },
+            widgetSlots: {
+              ...(curCfg?.widgetSlots || {}),
+              'character-skin': 'official-skin-default',
+            },
+          }),
+        );
+        broadcastThemeConfig(nextCfg);
+        sendJson(res, 200, { ok: true, reset: true, config: nextCfg });
+        return;
+      }
+
+      if (typeof body?.dirPath === 'string' && body.dirPath.trim()) {
+        const check = validateSkinDirPath(body.dirPath);
+        if (!check.ok) {
+          sendJson(res, 400, { ok: false, error: check.error || '自定义立绘目录无效' });
+          return;
+        }
+        const nextCfg = getEnrichedThemeConfig(
+          themeStore.update({
+            voice: {
+              ...(curCfg?.voice || {}),
+              activeSkin: 'custom',
+              customSkinDir: check.path,
+            },
+            widgetSlots: {
+              ...(curCfg?.widgetSlots || {}),
+              'character-skin': 'official-skin-custom',
+            },
+          }),
+        );
+        broadcastThemeConfig(nextCfg);
+        sendJson(res, 200, { ok: true, canceled: false, dirPath: check.path, config: nextCfg });
+        return;
+      }
+
+      if (typeof body?.filePath === 'string' && body.filePath.trim()) {
+        const check = validateSkinImagePath(body.filePath);
+        if (!check.ok) {
+          sendJson(res, 400, { ok: false, error: check.error || '自定义立绘图片无效' });
+          return;
+        }
+        const nextCfg = getEnrichedThemeConfig(
+          themeStore.update({
+            voice: {
+              ...(curCfg?.voice || {}),
+              activeSkin: 'custom',
+              customSkinDir: '',
+              customSkinFilePath: check.path,
+            },
+            widgetSlots: {
+              ...(curCfg?.widgetSlots || {}),
+              'character-skin': 'official-skin-custom',
+            },
+          }),
+        );
+        broadcastThemeConfig(nextCfg);
+        sendJson(res, 200, { ok: true, canceled: false, filePath: check.path, config: nextCfg });
+        return;
+      }
+
+      const mode = String(body?.mode || 'file').trim().toLowerCase();
+      if (mode === 'dir') {
+        const picked = await openNativeFolderDialog(
+          '选择自定义角色立绘目录（支持按角色与动作命名图片）',
+          validateSkinDirPath,
+        );
+        if (!picked.ok || picked.canceled || !picked.dirPath) {
+          sendJson(res, 200, { ...picked, config: getEnrichedThemeConfig() });
+          return;
+        }
+        const nextCfg = getEnrichedThemeConfig(
+          themeStore.update({
+            voice: {
+              ...(curCfg?.voice || {}),
+              activeSkin: 'custom',
+              customSkinDir: picked.dirPath,
+            },
+            widgetSlots: {
+              ...(curCfg?.widgetSlots || {}),
+              'character-skin': 'official-skin-custom',
+            },
+          }),
+        );
+        broadcastThemeConfig(nextCfg);
+        sendJson(res, 200, { ...picked, config: nextCfg });
+        return;
+      }
+
+      const picked = await openNativeMediaDialog(
+        '选择自定义角色立绘图片（PNG/WebP/GIF/JPG）',
+        '立绘图片 (*.png;*.webp;*.gif;*.avif;*.jpg;*.jpeg)|*.png;*.webp;*.gif;*.avif;*.jpg;*.jpeg',
+        validateSkinImagePath,
+      );
+      if (!picked.ok || picked.canceled || !picked.path) {
+        sendJson(res, 200, { ...picked, config: getEnrichedThemeConfig() });
+        return;
+      }
+      const nextCfg = getEnrichedThemeConfig(
+        themeStore.update({
+          voice: {
+            ...(curCfg?.voice || {}),
+            activeSkin: 'custom',
+            customSkinDir: '',
+            customSkinFilePath: picked.path,
+          },
+          widgetSlots: {
+            ...(curCfg?.widgetSlots || {}),
+            'character-skin': 'official-skin-custom',
+          },
+        }),
+      );
+      broadcastThemeConfig(nextCfg);
+      sendJson(res, 200, { ...picked, filePath: picked.path, config: nextCfg });
       return;
     }
 
@@ -1616,40 +2268,52 @@ export async function createHiveSidecarServer(options = {}) {
       const body = await readJsonBody(req);
       const skinId = String(body?.skinId || '').trim().toLowerCase();
       const skinMeta = ACHIEVEMENT_SKINS[skinId];
-      if (!skinMeta || skinId === 'default') {
+      if (!skinMeta || skinId === 'default' || skinId === 'custom') {
         sendJson(res, 400, { ok: false, error: `Invalid skin id: ${skinId}` });
         return;
       }
-      const curCfg = themeStore.get();
-      const unlocked = new Set(curCfg?.achievements?.unlocked || []);
-      if (skinMeta.unlockAchievementId && !unlocked.has(skinMeta.unlockAchievementId)) {
-        sendJson(res, 403, { ok: false, error: '尚未解锁该成就立绘皮肤' });
-        return;
-      }
       const resDl = await assetPackManager.downloadSkinPack(skinId, Boolean(body?.force));
+      let nextCfg = getEnrichedThemeConfig();
+      if (resDl.ok && body?.activate === true) {
+        const curCfg = themeStore.get();
+        nextCfg = getEnrichedThemeConfig(
+          themeStore.update({
+            voice: {
+              ...(curCfg?.voice || {}),
+              activeSkin: skinId,
+            },
+          }),
+        );
+        broadcastThemeConfig(nextCfg);
+      }
       sendJson(res, resDl.ok ? 200 : 502, {
         ok: Boolean(resDl.ok),
         skin: resDl.skin,
         skins: assetPackManager.getSkinsStatus(),
+        config: nextCfg,
       });
       return;
     }
 
     if (req.method === 'GET' && pathname === '/api/achievements') {
       const cur = getEnrichedThemeConfig();
-      const unlocked = cur?.achievements?.unlocked || [];
+      const unlocked = Array.from(ALLOWED_ACHIEVEMENT_IDS);
       sendJson(res, 200, {
         ok: true,
+        retired: true,
         catalog: ACHIEVEMENT_CATALOG,
         presets: ACHIEVEMENT_PRESETS,
         wallpapers: ACHIEVEMENT_WALLPAPERS,
         skinsCatalog: ACHIEVEMENT_SKINS,
+        secretLines: SECRET_VOICE_LINES,
         unlocked,
         stats: cur?.achievements?.stats || {},
         rewards: collectUnlockedRewards(unlocked),
         skinsStatus: assetPackManager.getSkinsStatus(),
         activeSkin: cur?.voice?.activeSkin || 'default',
         activeTitle: cur?.voice?.activeTitle || '',
+        customSkinDir: cur?.voice?.customSkinDir || '',
+        customSkinFilePath: cur?.voice?.customSkinFilePath || '',
       });
       return;
     }
@@ -1659,105 +2323,17 @@ export async function createHiveSidecarServer(options = {}) {
         sendJson(res, 403, { ok: false, error: 'Missing or invalid X-Sidecar-Token' });
         return;
       }
-      const body = await readJsonBody(req);
-      const evtType = String(body?.type || '').trim();
-      const curCfg = themeStore.get();
-      const curStats = {
-        ...(curCfg?.achievements?.stats || {}),
-        seenRoles: [...(curCfg?.achievements?.stats?.seenRoles || [])],
-        seenKeywords: [...(curCfg?.achievements?.stats?.seenKeywords || [])],
-      };
-
-      const nowDateObj = body?.nowIso ? new Date(body.nowIso) : new Date();
-      const safeNow = Number.isNaN(nowDateObj.getTime()) ? new Date() : nowDateObj;
-      const todayIso = safeNow.toISOString().slice(0, 10);
-      const localHour = Number.isInteger(body?.hour) ? Number(body.hour) : safeNow.getHours();
-
-      function touchActiveDay() {
-        if (!curStats.lastActiveDate) {
-          curStats.streakDays = 1;
-          curStats.lastActiveDate = todayIso;
-        } else if (curStats.lastActiveDate !== todayIso) {
-          const prevMs = Date.parse(`${curStats.lastActiveDate}T00:00:00Z`);
-          const curMs = Date.parse(`${todayIso}T00:00:00Z`);
-          const diffDays = Math.round((curMs - prevMs) / 86_400_000);
-          curStats.streakDays = diffDays === 1 ? Math.max(1, curStats.streakDays) + 1 : 1;
-          curStats.lastActiveDate = todayIso;
-        } else if (!curStats.streakDays) {
-          curStats.streakDays = 1;
-        }
-        if (localHour === 3) {
-          curStats.hasNightOwl = true;
-        }
-      }
-
-      if (evtType === 'conversation') {
-        curStats.conversations += Math.max(1, Math.round(Number(body?.delta) || 1));
-        touchActiveDay();
-      } else if (evtType === 'active') {
-        touchActiveDay();
-      } else if (evtType === 'role') {
-        const r = String(body?.role || '').trim().toLowerCase();
-        if (/^(neon|hydrogen|carbon|claude|gpt)$/.test(r) && !curStats.seenRoles.includes(r)) {
-          curStats.seenRoles.push(r);
-        }
-        touchActiveDay();
-      } else if (evtType === 'error') {
-        curStats.consecutiveErrors = (Number(curStats.consecutiveErrors) || 0) + 1;
-        curStats.maxConsecutiveErrors = Math.max(
-          Number(curStats.maxConsecutiveErrors) || 0,
-          curStats.consecutiveErrors,
-        );
-      } else if (evtType === 'error-reset') {
-        curStats.consecutiveErrors = 0;
-      } else if (evtType === 'ask') {
-        curStats.hasAskQuestion = true;
-      } else if (evtType === 'swarm') {
-        curStats.hasSwarm = true;
-      } else if (evtType === 'intimacy') {
-        const delta = Math.max(0, Math.round(Number(body?.delta) || 0));
-        const totalHint = Math.max(0, Math.round(Number(body?.total) || 0));
-        curStats.intimacyTotal = Math.max(curStats.intimacyTotal + delta, totalHint);
-      } else if (evtType === 'keyword') {
-        const gk = String(body?.groupKey || '').trim().toLowerCase().slice(0, 24);
-        if (gk && !curStats.seenKeywords.includes(gk)) {
-          curStats.seenKeywords.push(gk);
-        }
-      } else if (evtType !== 'sync') {
-        sendJson(res, 400, { ok: false, error: `Unknown achievement event type: ${evtType}` });
-        return;
-      }
-
-      const { nextUnlocked, newlyUnlocked } = evaluateAchievements(
-        curStats,
-        curCfg?.achievements?.unlocked || [],
-      );
-      const nextCfg = getEnrichedThemeConfig(
-        themeStore.update({
-          achievements: {
-            unlocked: nextUnlocked,
-            stats: curStats,
-          },
-        }),
-      );
-      broadcastThemeConfig(nextCfg);
-      if (newlyUnlocked.length > 0) {
-        broadcastThemeEvent({
-          seq: (themeEvents.seq += 1),
-          type: 'achievement-unlocked',
-          ids: newlyUnlocked,
-          role: nextCfg?.voice?.lastRole || 'neon',
-          ts: Date.now(),
-        });
-      }
+      const curCfg = getEnrichedThemeConfig();
+      const unlocked = Array.from(ALLOWED_ACHIEVEMENT_IDS);
       sendJson(res, 200, {
         ok: true,
-        newlyUnlocked,
-        unlocked: nextUnlocked,
+        retired: true,
+        newlyUnlocked: [],
+        unlocked,
         total: ACHIEVEMENT_CATALOG.length,
-        stats: nextCfg.achievements.stats,
-        rewards: collectUnlockedRewards(nextUnlocked),
-        config: nextCfg,
+        stats: curCfg?.achievements?.stats || {},
+        rewards: collectUnlockedRewards(unlocked),
+        config: curCfg,
       });
       return;
     }
@@ -1769,19 +2345,15 @@ export async function createHiveSidecarServer(options = {}) {
       }
       const body = await readJsonBody(req);
       const curCfg = themeStore.get();
-      const rewards = collectUnlockedRewards(curCfg?.achievements?.unlocked || []);
+      const rewards = collectUnlockedRewards();
       const patch = {};
       const voicePatch = { ...(curCfg?.voice || {}) };
       let touchedVoice = false;
 
       if (typeof body?.activeSkin === 'string') {
         const skin = body.activeSkin.trim().toLowerCase();
-        if (!ACHIEVEMENT_SKINS[skin]) {
+        if (skin !== 'custom' && !ACHIEVEMENT_SKINS[skin]) {
           sendJson(res, 400, { ok: false, error: `无效皮肤 ID: ${skin}` });
-          return;
-        }
-        if (skin !== 'default' && !rewards.skins.includes(skin)) {
-          sendJson(res, 403, { ok: false, error: '尚未解锁该立绘皮肤奖励' });
           return;
         }
         voicePatch.activeSkin = skin;
@@ -1789,10 +2361,6 @@ export async function createHiveSidecarServer(options = {}) {
       }
       if (typeof body?.activeTitle === 'string') {
         const title = body.activeTitle.trim().slice(0, 24);
-        if (title && !rewards.titles.includes(title)) {
-          sendJson(res, 403, { ok: false, error: '尚未解锁该成就称号奖励' });
-          return;
-        }
         voicePatch.activeTitle = title;
         touchedVoice = true;
       }
@@ -1802,20 +2370,12 @@ export async function createHiveSidecarServer(options = {}) {
           sendJson(res, 400, { ok: false, error: `无效主题配色: ${pId}` });
           return;
         }
-        if (ACHIEVEMENT_PRESETS[pId] && !rewards.presets.includes(pId)) {
-          sendJson(res, 403, { ok: false, error: '尚未解锁该成就配色奖励' });
-          return;
-        }
         patch.preset = pId;
       }
       if (typeof body?.wallpaperMode === 'string') {
         const wm = body.wallpaperMode.trim();
         if (!ALLOWED_WALLPAPER_MODES.has(wm)) {
           sendJson(res, 400, { ok: false, error: `无效壁纸模式: ${wm}` });
-          return;
-        }
-        if (ACHIEVEMENT_WALLPAPERS[wm] && !rewards.wallpapers.includes(wm)) {
-          sendJson(res, 403, { ok: false, error: '尚未解锁该成就壁纸奖励' });
           return;
         }
         patch.wallpaper = { ...(curCfg?.wallpaper || {}), mode: wm };
@@ -1897,9 +2457,10 @@ export async function createHiveSidecarServer(options = {}) {
       sendJson(res, 200, {
         ...status,
         managedByAgyDock,
-        selfUpdate: managedByAgyDock
-          ? { canSelfUpdate: false, state: 'disabled', reason: 'managed-by-agy-dock' }
-          : selfUpdater.getStatus(),
+        selfUpdate:
+          managedByAgyDock || !selfUpdater
+            ? { canSelfUpdate: false, state: 'disabled', reason: managedByAgyDock ? 'managed-by-agy-dock' : 'self-updater-unavailable' }
+            : selfUpdater.getStatus(),
       });
       return;
     }
@@ -2245,6 +2806,9 @@ export async function createHiveSidecarServer(options = {}) {
       if (evtType === 'open-workshop' && body?.source === 'host') {
         themeEvents.latest.openWorkshop = true;
       }
+      if (evtType === 'open-telemetry-archive' && body?.source === 'host') {
+        themeEvents.latest.tab = themeEvents.latest.tab || 'telemetry';
+      }
       if (body?.source === 'sidecar') {
         broadcastThemeEvent(themeEvents.latest);
       }
@@ -2445,18 +3009,24 @@ export async function createHiveSidecarServer(options = {}) {
         transport: 'native-asar',
         managedByAgyDock,
       };
-      let script = '';
+      let bodyBuf = null;
       if (urlObj.searchParams.get('fresh') === '1' || hotReloadVersion > 0) {
         try {
-          script = await compileFreshHostBootstrap(REPO_ROOT, { origin, logoDataUri, ...bootstrapOpts });
+          const freshScript = await compileFreshHostBootstrap(REPO_ROOT, { origin, logoDataUri, ...bootstrapOpts });
+          bodyBuf = Buffer.from(freshScript, 'utf8');
         } catch {
-          script = buildCdpOverlayScript(origin, logoDataUri, bootstrapOpts);
+          bodyBuf = getCachedHostBootstrapBuffer(bootstrapOpts);
         }
       } else {
-        script = buildCdpOverlayScript(origin, logoDataUri, bootstrapOpts);
+        bodyBuf = getCachedHostBootstrapBuffer(bootstrapOpts);
       }
-      res.writeHead(200, { ...CORS_HEADERS, 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(script);
+      res.writeHead(200, {
+        ...CORS_HEADERS,
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Content-Length': bodyBuf.length,
+        'Cache-Control': 'no-store',
+      });
+      res.end(bodyBuf);
       return;
     }
 
@@ -2467,6 +3037,8 @@ export async function createHiveSidecarServer(options = {}) {
       }
       const sseRole = String(urlObj.searchParams.get('role') || 'host').trim();
       const targetSet = sseRole === 'sidecar' ? sidecarVoiceSseClients : sseClients;
+      const maxClients = sseRole === 'sidecar' ? MAX_SIDECAR_SSE_CLIENTS : MAX_HOST_SSE_CLIENTS;
+      evictExcessSseClients(targetSet, maxClients);
       res.writeHead(200, {
         ...CORS_HEADERS,
         'Content-Type': 'text/event-stream; charset=utf-8',
@@ -2491,6 +3063,7 @@ export async function createHiveSidecarServer(options = {}) {
         ...base,
         managedByAgyDock,
         nativeClientCount: sseClients.size,
+        sidecarClientCount: sidecarVoiceSseClients.size,
         nativeConnected: sseClients.size > 0,
         nativePatchAutoHealed,
       });
@@ -2689,6 +3262,96 @@ export async function createHiveSidecarServer(options = {}) {
       return;
     }
 
+    if (pathname.startsWith('/api/mobile-connect/')) {
+      if (!verifyAuth(req)) {
+        sendJson(res, 403, { ok: false, error: 'Missing or invalid X-Sidecar-Token' });
+        return;
+      }
+      try {
+        if (req.method === 'GET' && pathname === '/api/mobile-connect/status') {
+          sendJson(res, 200, await mobileConnectManager.getStatus());
+          return;
+        }
+        if (req.method === 'POST' && pathname === '/api/mobile-connect/bridge/config') {
+          const body = await readJsonBody(req);
+          sendJson(res, 200, await mobileConnectManager.updateBridgeConfig(body));
+          return;
+        }
+        if (req.method === 'POST' && pathname === '/api/mobile-connect/relay/config') {
+          const body = await readJsonBody(req);
+          sendJson(res, 200, await mobileConnectManager.updateRelayConfig(body));
+          return;
+        }
+        if (req.method === 'POST' && pathname === '/api/mobile-connect/relay/keygen') {
+          const body = await readJsonBody(req);
+          const relay = await mobileConnectManager.generateRelayKeypair({ force: body?.force === true });
+          sendJson(res, 200, { ok: true, relay });
+          return;
+        }
+        if (req.method === 'POST' && pathname === '/api/mobile-connect/relay/fingerprint') {
+          const body = await readJsonBody(req);
+          sendJson(res, 200, await mobileConnectManager.probeHostFingerprint(body?.host, body?.port));
+          return;
+        }
+        if (req.method === 'POST' && pathname === '/api/mobile-connect/relay/action') {
+          const body = await readJsonBody(req);
+          const act = String(body?.action || '').trim();
+          if (act === 'connect') mobileConnectManager.connectRelay();
+          else if (act === 'disconnect') mobileConnectManager.disconnectRelay();
+          else if (act === 'reconnect') mobileConnectManager.reconnectRelay();
+          else {
+            sendJson(res, 400, { ok: false, error: 'Invalid relay action' });
+            return;
+          }
+          sendJson(res, 200, await mobileConnectManager.getStatus());
+          return;
+        }
+        if (req.method === 'POST' && pathname === '/api/mobile-connect/daemon') {
+          const body = await readJsonBody(req);
+          const act = String(body?.action || '').trim();
+          if (act === 'install') sendJson(res, 200, await mobileConnectManager.installDaemon());
+          else if (act === 'uninstall') sendJson(res, 200, await mobileConnectManager.uninstallDaemon());
+          else if (act === 'start') sendJson(res, 200, await mobileConnectManager.startDaemon());
+          else if (act === 'stop') sendJson(res, 200, await mobileConnectManager.stopDaemon());
+          else sendJson(res, 400, { ok: false, error: 'Invalid daemon action' });
+          return;
+        }
+        if (req.method === 'POST' && pathname === '/api/mobile-connect/pair/start') {
+          const out = await mobileConnectManager.proxyLocalMobileRequest('POST', '/api/mobile/pair/start', {});
+          sendJson(res, out.status, out.json);
+          return;
+        }
+        if (req.method === 'POST' && pathname === '/api/mobile-connect/devices/revoke') {
+          const body = await readJsonBody(req);
+          const out = await mobileConnectManager.proxyLocalMobileRequest('POST', '/api/mobile/pair/revoke', body);
+          sendJson(res, out.status, out.json);
+          return;
+        }
+        if (req.method === 'POST' && pathname === '/api/mobile-connect/devices/role') {
+          const body = await readJsonBody(req);
+          const deviceId = String(body?.deviceId || '').trim();
+          const role = body?.role === 'admin' || body?.role === 'member' ? body.role : '';
+          if (!deviceId || !role) {
+            sendJson(res, 400, { ok: false, error: 'Missing deviceId or role' });
+            return;
+          }
+          const out = await mobileConnectManager.proxyLocalMobileRequest(
+            'POST',
+            `/api/mobile/devices/${encodeURIComponent(deviceId)}/role`,
+            { role },
+          );
+          sendJson(res, out.status, out.json);
+          return;
+        }
+      } catch (err) {
+        const status = Number(err?.statusCode) || 500;
+        sendJson(res, status, { ok: false, error: err?.message || String(err) });
+        return;
+      }
+      sendJson(res, 404, { ok: false, error: 'Unknown mobile-connect endpoint' });
+      return;
+    }
+
     if (req.method === 'GET' && pathname === '/api/swarm') {
       if (urlObj.searchParams.get('demo') === '1') {
         sendJson(res, 200, buildDemoSwarmSnapshot());
@@ -2753,16 +3416,55 @@ export async function createHiveSidecarServer(options = {}) {
   const server = createServer((req, res) => {
     void dispatch(req, res).catch((err) => {
       if (!res.headersSent) {
+        if (err?.statusCode === 413 || err?.code === 'PAYLOAD_TOO_LARGE') {
+          res.writeHead(413, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            Connection: 'close',
+          });
+          res.end(JSON.stringify({ ok: false, error: 'Payload Too Large' }));
+          const t = setTimeout(() => {
+            try { req.destroy(); } catch {}
+          }, 500);
+          t.unref?.();
+          return;
+        }
         sendJson(res, 500, { ok: false, error: err?.message || String(err) });
       }
     });
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      socket.on('error', () => {});
+      const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
+      if (urlObj.pathname !== '/api/mobile/acp/tunnel') {
+        socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nForbidden', () => {
+          try { socket.destroy(); } catch {}
+        });
+        const t = setTimeout(() => {
+          try { if (!socket.destroyed) socket.destroy(); } catch {}
+        }, 200);
+        t.unref?.();
+        return;
+      }
+      mobileBridge.handleUpgrade(req, socket, head, urlObj);
+    } catch {
+      try {
+        socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nBad Request', () => {
+          try { socket.destroy(); } catch {}
+        });
+      } catch {
+        try { socket.destroy(); } catch {}
+      }
+    }
   });
 
   await new Promise((resolveListen, rejectListen) => {
     const onInitialError = (err) => {
       if (err?.code === 'EADDRINUSE' && listenPort !== 0) {
         server.once('error', rejectListen);
-        server.listen(0, '127.0.0.1', () => {
+        server.listen(0, bindHost, () => {
           server.off('error', rejectListen);
           resolveListen();
         });
@@ -2771,14 +3473,14 @@ export async function createHiveSidecarServer(options = {}) {
       rejectListen(err);
     };
     server.once('error', onInitialError);
-    server.listen(listenPort, '127.0.0.1', () => {
+    server.listen(listenPort, bindHost, () => {
       server.off('error', onInitialError);
       resolveListen();
     });
   });
 
   const addr = server.address();
-  const actualPort = typeof addr === 'object' && addr ? addr.port : listenPort;
+  actualPort = typeof addr === 'object' && addr ? addr.port : listenPort;
   const origin = `http://127.0.0.1:${actualPort}`;
   const runtimeEndpointPath = options.runtimeEndpointPath
     ? path.resolve(options.runtimeEndpointPath)
@@ -2805,6 +3507,107 @@ export async function createHiveSidecarServer(options = {}) {
       /* 忽略名片写入异常，不影响 Sidecar 主循环 */
     }
   };
+  let cachedHostBootstrap = { key: '', buf: null };
+  function getCachedHostBootstrapBuffer(bootstrapOpts) {
+    const key = `${origin}|${hotReloadVersion}|${JSON.stringify(bootstrapOpts?.themeConfig || {})}`;
+    if (cachedHostBootstrap.key === key && cachedHostBootstrap.buf) {
+      return cachedHostBootstrap.buf;
+    }
+    const script = buildCdpOverlayScript(origin, logoDataUri, bootstrapOpts);
+    const buf = Buffer.from(script, 'utf8');
+    cachedHostBootstrap = { key, buf };
+    return buf;
+  }
+
+  function buildColdThemeCachePayload(cfg) {
+    if (!cfg || typeof cfg !== 'object' || cfg.enabled === false) {
+      return { version: BRAND_META.version, enabled: false, updatedAt: Date.now() };
+    }
+    const pack = cfg.activeThemePack && typeof cfg.activeThemePack === 'object' ? cfg.activeThemePack : null;
+    const rawPreset = String(cfg.preset || 'auto').trim();
+    const isAuto = rawPreset === 'auto' && !pack;
+    const presetKey = isAuto
+      ? 'nebula-day'
+      : (THEME_PRESETS[rawPreset]
+        ? rawPreset
+        : (pack?.basePreset && THEME_PRESETS[pack.basePreset] ? pack.basePreset : 'nebula-day'));
+    const presetObj = THEME_PRESETS[presetKey] || THEME_PRESETS['nebula-day'];
+    const darkPresetObj = THEME_PRESETS['starry-nest'] || presetObj;
+    const accentRole = cfg.accentMode && ROLE_PALETTES[cfg.accentMode] ? cfg.accentMode : 'neon';
+    const pal = ROLE_PALETTES[accentRole] || ROLE_PALETTES.neon;
+
+    const formatVars = (varsObj) =>
+      Object.entries(varsObj || {})
+        .filter(([k, v]) => typeof k === 'string' && k.startsWith('--') && typeof v === 'string' && v.trim())
+        .map(([k, v]) => `  ${k}: ${v} !important;`)
+        .join('\n');
+
+    const roleVarsBlock = [
+      `  --gk-role-primary: ${pal.primary};`,
+      `  --gk-role-accent2: ${pal.accent2};`,
+      `  --gk-role-accent3: ${pal.accent3};`,
+      `  --gk-role-glow: ${pal.glow};`,
+      `  --gk-role-gradient: ${pal.gradient};`,
+      ...(cfg.accentMode === 'off' ? [] : [`  --primary: ${pal.primary} !important;`]),
+    ].join('\n');
+
+    let earlyCss = '';
+    let bgColor = '';
+    const htmlAttrs = {
+      'data-gk-radius': String(cfg.cornerRadius || 'soft'),
+      'data-gk-accent-on': cfg.accentMode === 'off' ? '0' : '1',
+      ...(pack?.id ? { 'data-gk-pack': String(pack.id) } : {}),
+    };
+
+    if (isAuto) {
+      earlyCss = [
+        `:root {\n  color-scheme: light !important;\n${formatVars(presetObj.vars)}\n${roleVarsBlock}\n}`,
+        `@media (prefers-color-scheme: dark) {\n  :root {\n    color-scheme: dark !important;\n${formatVars(darkPresetObj.vars)}\n  }\n}`,
+        `html, body { background-color: var(--body-background, var(--background)) !important; color: var(--foreground) !important; }`,
+      ].join('\n');
+    } else {
+      const scheme = pack?.scheme === 'dark' || pack?.scheme === 'light' ? pack.scheme : presetObj.scheme;
+      const mergedVars = { ...(presetObj.vars || {}), ...(pack?.tokens || {}) };
+      bgColor = String(mergedVars['--body-background'] || mergedVars['--background'] || (scheme === 'dark' ? '#0B0E1C' : '#EBF0FC')).trim();
+      if (!/^#[0-9a-fA-F]{6}$/.test(bgColor)) {
+        bgColor = scheme === 'dark' ? '#0B0E1C' : '#EBF0FC';
+      }
+      htmlAttrs['data-gk-theme'] = presetKey;
+      htmlAttrs['data-gk-scheme'] = scheme;
+      earlyCss = [
+        `:root {\n  color-scheme: ${scheme} !important;\n${formatVars(mergedVars)}\n${roleVarsBlock}\n}`,
+        `html, body { background-color: ${bgColor} !important; color: var(--foreground) !important; }`,
+      ].join('\n');
+    }
+
+    const extraPackCss = [];
+    if (pack?.controls && typeof pack.controls === 'object') {
+      try {
+        const compiled = compileControlsToCss(pack.id || 'custom', pack.controls);
+        if (compiled) extraPackCss.push(compiled);
+      } catch {}
+    }
+    if (typeof pack?.customCss === 'string' && pack.customCss.trim()) {
+      extraPackCss.push(pack.customCss.trim());
+    }
+    const surfaceRules = [
+      'aside.bg-sidebar, div.h-full.bg-sidebar, [data-testid="sidebar"] { background-color: var(--sidebar) !important; }',
+      '.surface-composer-card, .surface-composer { background-color: var(--gk-composer-bg, var(--card)) !important; border-color: var(--card-border, var(--border)) !important; }',
+    ].join('\n');
+    const css = [earlyCss, surfaceRules, ...extraPackCss].filter(Boolean).join('\n');
+
+    return {
+      version: BRAND_META.version,
+      enabled: true,
+      preset: rawPreset,
+      bgColor,
+      htmlAttrs,
+      earlyCss,
+      css,
+      updatedAt: Date.now(),
+    };
+  }
+
   writeColdStartupCache = (overrideCfg = null) => {
     try {
       const dir = path.dirname(runtimeEndpointPath);
@@ -2824,6 +3627,7 @@ export async function createHiveSidecarServer(options = {}) {
       );
       const cacheScriptPath = path.join(dir, 'cold-startup-cache.js');
       const cacheMetaPath = path.join(dir, 'cold-startup-meta.json');
+      const cacheThemePath = path.join(dir, 'cold-theme-cache.json');
       const meta = {
         version: BRAND_META.version,
         canAutoPlay,
@@ -2836,25 +3640,51 @@ export async function createHiveSidecarServer(options = {}) {
         updatedAt: Date.now(),
       };
       const scriptContent = buildColdStartupCacheScript({ themeConfig: cfg });
+      const themeCachePayload = buildColdThemeCachePayload(cfg);
       const tmpScript = `${cacheScriptPath}.tmp.${process.pid}`;
       const tmpMeta = `${cacheMetaPath}.tmp.${process.pid}`;
+      const tmpTheme = `${cacheThemePath}.tmp.${process.pid}`;
       fs.writeFileSync(tmpScript, scriptContent, 'utf8');
       fs.renameSync(tmpScript, cacheScriptPath);
       fs.writeFileSync(tmpMeta, JSON.stringify(meta, null, 2), 'utf8');
       fs.renameSync(tmpMeta, cacheMetaPath);
+      fs.writeFileSync(tmpTheme, JSON.stringify(themeCachePayload), 'utf8');
+      fs.renameSync(tmpTheme, cacheThemePath);
     } catch {
       /* 忽略冷启动缓存写入异常，不影响 Sidecar 主循环 */
     }
   };
   writeRuntimeEndpoint();
-  writeColdStartupCache();
+  const isProdAutoBoot = options.port === undefined && !process.env.NODE_TEST_CONTEXT;
+  if (isProdAutoBoot) {
+    setImmediate(() => {
+      try {
+        // 先预热 /api/host-bootstrap.js 内存缓冲，让主进程 fs.watch 拉取即时命中，再异步落盘冷启缓存与自愈补丁
+        getCachedHostBootstrapBuffer({
+          sideToken: validTokens[0] || generatedToken,
+          themeConfig: getEnrichedThemeConfig(),
+          transport: 'native-asar',
+        });
+      } catch {}
+      writeColdStartupCache();
+      if (options.autoHealNativePatch === undefined) {
+        runNativePatchAutoHeal();
+      }
+    });
+  } else {
+    writeColdStartupCache();
+    if (options.autoHealNativePatch === undefined) {
+      runNativePatchAutoHeal();
+    }
+  }
 
-  if (options.enableCdp !== false) {
+  if (shouldEnableCdpInjector(options)) {
     cdpInjector = new CdpHostInjector({
       serverBaseUrl: origin,
       logoDataUri,
       debugPort: options.cdpPort,
       sideToken: validTokens[0] || generatedToken,
+      runtimeEndpointPath,
       getThemeConfig: () => getEnrichedThemeConfig(),
       managedByAgyDock,
     });
@@ -2862,10 +3692,11 @@ export async function createHiveSidecarServer(options = {}) {
   }
 
   const inject = async ({ method = 'GET', url = '/', headers = {}, body = '' } = {}) => {
+    const upperMethod = String(method || 'GET').toUpperCase();
     const res = await fetch(`${origin}${url}`, {
-      method,
+      method: upperMethod,
       headers,
-      ...(method === 'POST' ? { body } : {}),
+      ...(['POST', 'PUT', 'PATCH', 'DELETE'].includes(upperMethod) ? { body } : {}),
     });
     const text = await res.text();
     return {
@@ -2878,18 +3709,38 @@ export async function createHiveSidecarServer(options = {}) {
     };
   };
 
+  if (options.waitMobileConnectStart) {
+    await mobileConnectManager.start();
+  } else {
+    void mobileConnectManager.start().catch(() => {});
+  }
+
   return {
     server,
     port: actualPort,
     origin,
+    bindHost,
+    lanBound,
     sideToken: generatedToken,
     runtimeEndpointPath,
     cdpInjector,
+    mobileBridge,
+    mobileConnectManager,
     inject,
-    close: () => {
+    close: async () => {
+      try { await mobileConnectManager?.close(); } catch {}
+      try { mobileBridge?.close(); } catch {}
       if (autoUpdateTimer) {
         clearTimeout(autoUpdateTimer);
         autoUpdateTimer = null;
+      }
+      if (telemetryWarmTimer) {
+        clearTimeout(telemetryWarmTimer);
+        telemetryWarmTimer = null;
+      }
+      if (telemetryWarmJob) {
+        telemetryWarmJob.cancel();
+        telemetryWarmJob = null;
       }
       clearInterval(ssePingTimer);
       for (const client of Array.from(sseClients)) {
