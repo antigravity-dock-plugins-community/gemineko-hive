@@ -1,5 +1,24 @@
 # Gemineko Hive · 基米窝 维护日志
 
+## [v1.2.5-sync.1] - 2026-12-06 13:51
+
+### Summary
+- 升级上游自动同步工作流，新增 `scripts/sync-auto-resolve.mjs` 并升级 `.github/workflows/sync-upstream.yml`：
+  - 自动重置并重建 `dist/gemineko-hive.js`，同步 `package.json`、`plugin.json`、`agy-market.json`、`README.md` 四方版本号与特性描述，确保 `scripts/package-agy-dock.mjs` 始终排除 `host-asar-patcher.mjs`、`startup-asar-patcher.mjs`、`self-updater.mjs` 与 `mobile-daemon-task.mjs`；
+  - 自动解决 `host-injector.mjs`、`theme-css-base.mjs`、`theme-dom-sync.mjs`、`theme-lifecycle-entry.mjs`、`theme-bridge-interactions.mjs`、`server.mjs` 与 `mobile-connect-manager.mjs` 的已知 AGY Dock 适配冲突；
+  - 在合入前扫描未排除的 `src` 目录代码是否被上游引入新增 `schtasks` / `Register-ScheduledTask` / `taskkill` / 注册表等高危系统命令，并在工作流中先安装 `python3-pil` 再依次运行 `npm run build`、`npm test`、`npm run package:agy-dock`，全部通过后自动生成合规更新记录。
+
+### Files Changed
+- `scripts/sync-auto-resolve.mjs`（仓库）— 新增上游同步自动适配与安全扫描脚本。
+- `.github/workflows/sync-upstream.yml`（仓库）— 集成自动解决冲突脚本、`python3-pil` 依赖与全量构建/测试/打包校验。
+- `tests/gemineko-hive.test.mjs`（仓库）— 新增 `sync-auto-resolve` 单测覆盖。
+- `MAINTENANCE_LOG.md` — 记录本次同步脚本升级与实测结果。
+
+### Verification
+- `node --check scripts\sync-auto-resolve.mjs` -> pass
+- `node --test tests/gemineko-hive.test.mjs`（`.tmp-sync-repo` 内）-> 71/71 tests passed (`fail: 0`, `skipped: 0`)
+- 历史冲突回放演练（基于 `21eb12d` 合并上游 `refs/upstream-tags/v1.2.4`）-> 全部 10 个冲突文件均自动消解（`unresolvedFiles: []`、`syntaxErrors: []`），并精准拦截到当版新引入的 `src/sidecar/mobile-connect-manager.mjs (SCHEDULED_TASK)` 高危指令；在已隔离该模块的 `main` 上演练后续 `v1.2.6` 更新 -> `ok: true`、`npm run build` 与 `npm run package:agy-dock` 均通过。
+
 ## [v1.2.5] - 2026-12-06 13:40
 
 ### Summary

@@ -10,6 +10,7 @@ import vm from 'node:vm';
 import { deflateSync } from 'node:zlib';
 import { buildGeminekoBundle } from '../scripts/build-bundle.mjs';
 import { buildAgyDockPackage } from '../scripts/package-agy-dock.mjs';
+import { computeTargetVersion, hasConflictMarkers, resolveConflictHunks, scanAgyDockSecurityRisks } from '../scripts/sync-auto-resolve.mjs';
 import {
   AsarArchive,
   HOST_ASAR_MARK_END,
@@ -9739,4 +9740,23 @@ test('AGY Dock 调色板开关保持可用、隐藏原生侧边栏跳转，且 W
   assert.match(runtimeSrc, /gemineko-host-core-ui-v1/);
   assert.match(runtimeSrc, /window\.__GEMINEKO_MANAGED_BY_AGY_DOCK__/);
   assert.match(runtimeSrc, /主题总开关：开/);
+});
+
+test('sync-auto-resolve 版本递增、冲突解析与 AGY Dock 安全高危指令巡检正常', () => {
+  assert.equal(computeTargetVersion('1.2.5', 'v1.2.5'), '1.2.6');
+  assert.equal(computeTargetVersion('1.2.5', 'v1.3.0'), '1.3.0');
+  assert.deepEqual(scanAgyDockSecurityRisks(REPO_ROOT), []);
+
+  const conflict = [
+    'const x = 1;',
+    '<<<<<<< HEAD',
+    'window.__GEMINEKO_MANAGED_BY_AGY_DOCK__ = false;',
+    '=======',
+    'window.__GEMINEKO_HOST_TOKEN_FP__ = "";',
+    '>>>>>>> refs/upstream-tags/v1.3.0',
+  ].join('\n');
+  assert.equal(hasConflictMarkers(conflict), true);
+  const res = resolveConflictHunks(conflict, (o, t) => `${o}${t}`);
+  assert.equal(res.unresolved, false);
+  assert.equal(hasConflictMarkers(res.text), false);
 });

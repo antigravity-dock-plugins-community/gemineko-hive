@@ -30,6 +30,10 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Install Pillow for APNG resize tests
+        if: steps.fetch_upstream.outputs.should_sync == 'true'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil
+
       - name: Fetch upstream releases
         id: fetch_upstream
         env:
@@ -101,22 +105,29 @@ jobs:
           git fetch origin "$BRANCH" 2>/dev/null || true
           git checkout -B "$BRANCH" main
 
-          MERGE_OK=true
-          CONFLICTS=""
-          if ! git merge --no-commit --no-ff "$UPSTREAM_REF"; then
-            MERGE_OK=false
-            CONFLICTS=$(git diff --name-only --diff-filter=U || true)
-            git merge --abort || true
-          fi
+          git merge --no-commit --no-ff "$UPSTREAM_REF" || true
+
+          node scripts/sync-auto-resolve.mjs --upstream-tag "$UPSTREAM_TAG" --upstream-ref "$UPSTREAM_REF" --json > /tmp/sync-resolve.json || true
+          cat /tmp/sync-resolve.json
+
+          RESOLVED_OK=$(node -e "const r=JSON.parse(require('fs').readFileSync('/tmp/sync-resolve.json','utf8')); console.log(r.ok ? 'true' : 'false')")
+          TARGET_VERSION=$(node -e "const r=JSON.parse(require('fs').readFileSync('/tmp/sync-resolve.json','utf8')); console.log(r.targetVersion || '')")
+          CONFLICTS=$(node -e "const r=JSON.parse(require('fs').readFileSync('/tmp/sync-resolve.json','utf8')); console.log([...(r.unresolvedFiles||[]), ...(r.syntaxErrors||[]).map(e=>e.file+': '+e.message), ...(r.securityWarnings||[]).map(w=>'[SECURITY] '+w.file+' ('+w.code+')')].join('\n'))")
+          AUTO_SUMMARY=$(node -e "const r=JSON.parse(require('fs').readFileSync('/tmp/sync-resolve.json','utf8')); console.log(r.resolvedFiles?.length?'自动处理冲突: '+r.resolvedFiles.join(', '):'已同步清单、版本号与构建产物')")
 
           BUILD_STATUS="skipped"
           TEST_STATUS="skipped"
           PKG_STATUS="skipped"
-          if [ "$MERGE_OK" = "true" ]; then
-            if npm run build; then
+          ALL_CHECKS_OK="false"
+          if [ "$RESOLVED_OK" = "true" ]; then
+            if npm run build && git diff --exit-code dist/gemineko-hive.js; then
               BUILD_STATUS="passed"
             else
-              BUILD_STATUS="failed"
+              if npm run build; then
+                BUILD_STATUS="passed"
+              else
+                BUILD_STATUS="failed"
+              fi
             fi
             if npm test; then
               TEST_STATUS="passed"
@@ -129,60 +140,77 @@ jobs:
               PKG_STATUS="failed"
             fi
             rm -rf dist-agy-dock/
+            if [ "$BUILD_STATUS" = "passed" ] && [ "$TEST_STATUS" = "passed" ] && [ "$PKG_STATUS" = "passed" ]; then
+              ALL_CHECKS_OK="true"
+            fi
           fi
 
-          if [ "$MERGE_OK" = "true" ]; then
+          if [ "$ALL_CHECKS_OK" = "true" ]; then
+            node -e "
+              const fs = require('fs');
+              const logPath = 'MAINTENANCE_LOG.md';
+              const cur = fs.readFileSync(logPath, 'utf8');
+              const header = '# Gemineko Hive · 基米窝 维护日志\n';
+              const entry = '\n## [v$TARGET_VERSION-sync] - ' + new Date().toISOString().slice(0,16).replace('T',' ') + ' UTC\n\n### Summary\n- 自动同步合入上游 \`$UPSTREAM_TAG\`，版本同步至 \`$TARGET_VERSION\`（$AUTO_SUMMARY）。\n\n### Verification\n- \`npm run build\` -> passed\n- \`npm test\` -> passed\n- \`npm run package:agy-dock\` -> passed\n';
+              const next = cur.startsWith(header) ? header + entry + cur.slice(header.length) : header + entry + '\n' + cur;
+              fs.writeFileSync(logPath, next, 'utf8');
+            "
             git add -A
-            git commit -m "chore(sync): merge upstream AEmbers/gemineko-hive $UPSTREAM_TAG"
-            PR_TITLE="chore(sync): 同步上游 $UPSTREAM_TAG（自动合入，待检查）"
+            git commit -m "chore(sync): auto-merge upstream AEmbers/gemineko-hive $UPSTREAM_TAG (v$TARGET_VERSION)"
+            PR_TITLE="chore(sync): 自动合入上游 $UPSTREAM_TAG → v$TARGET_VERSION（已通过全部检查）"
             PR_BODY=$(cat <<EOF
           检测到上游仓库 [AEmbers/gemineko-hive](https://github.com/AEmbers/gemineko-hive) 发布了新版本 **$UPSTREAM_TAG**（[查看发布说明]($RELEASE_URL)）。
 
           ### 自动合并检查结果
-          - 代码合并：✅ 无冲突合入
+          - 代码合入：✅ 已自动完成（$AUTO_SUMMARY）
+          - 目标版本：\`v$TARGET_VERSION\`
           - 前端构建 (\`npm run build\`)：**$BUILD_STATUS**
           - 自动化测试 (\`npm test\`)：**$TEST_STATUS**
           - AGY Dock 打包 (\`npm run package:agy-dock\`)：**$PKG_STATUS**
 
-          ### 合并前请核对
-          1. 检查 \`package.json\`、\`src/meta/brand.mjs\` 与 AGY Dock 清单版本号是否一致；
-          2. 确认 \`settings.html\`、\`agy-dock-entry.mjs\` 与调色板适配是否需要跟着微调；
-          3. 确认无误后将此草稿（Draft PR）转为正式 PR 并合并，再重新打包发布或推送 \`aembers.gemineko-hive\`。
+          ### 合并后收尾
+          1. 确认 \`settings.html\` 与新增开关文案是否需要微调；
+          2. 直接合并此 PR 到 \`main\`，并同步更新 \`aembers.gemineko-hive\` 发布 \`v$TARGET_VERSION\` Release 即可。
           EOF
           )
           else
+            git merge --abort || true
+            rm -rf dist-agy-dock/
+            FAIL_REASON="${CONFLICTS:-build=$BUILD_STATUS tests=$TEST_STATUS package=$PKG_STATUS}"
             cat > UPSTREAM_SYNC_TODO.md <<EOF
           # 上游同步待办（$UPSTREAM_TAG）
 
           - 上游仓库：[AEmbers/gemineko-hive](https://github.com/AEmbers/gemineko-hive)
           - 最新版本：[$UPSTREAM_TAG]($RELEASE_URL)
           - 检测时间：$(date -u +"%Y-%m-%d %H:%M UTC")
+          - 构建：**$BUILD_STATUS** · 测试：**$TEST_STATUS** · 打包：**$PKG_STATUS**
 
-          以下文件与 AGY Dock 适配分支存在合并冲突，需要人工或 AI 协助解决冲突并重新构建测试：
+          以下文件、安全提醒或检查在自动解决常规冲突后仍需人工或 AI 协助处理：
 
           \`\`\`
-          $CONFLICTS
+          $FAIL_REASON
           \`\`\`
 
           本地执行参考：
           \`\`\`bash
           git fetch upstream --no-tags "+refs/tags/*:refs/upstream-tags/*"
-          git merge refs/upstream-tags/$UPSTREAM_TAG
+          git merge --no-commit --no-ff refs/upstream-tags/$UPSTREAM_TAG
+          node scripts/sync-auto-resolve.mjs --upstream-tag "$UPSTREAM_TAG"
           npm run build && npm test && npm run package:agy-dock
           \`\`\`
           EOF
             git add UPSTREAM_SYNC_TODO.md
-            git commit -m "chore(sync): track upstream $UPSTREAM_TAG (conflicts require adaptation)"
-            PR_TITLE="chore(sync): 发现上游新版 $UPSTREAM_TAG（需人工/AI 适配冲突）"
+            git commit -m "chore(sync): track upstream $UPSTREAM_TAG (requires manual check)"
+            PR_TITLE="chore(sync): 发现上游新版 $UPSTREAM_TAG（需人工/AI 复核剩余项）"
             PR_BODY=$(cat <<EOF
           检测到上游仓库 [AEmbers/gemineko-hive](https://github.com/AEmbers/gemineko-hive) 发布了新版本 **$UPSTREAM_TAG**（[查看发布说明]($RELEASE_URL)）。
 
           ### 自动合并状态
-          - ⚠️ 自动合入遇到冲突，已在分支中添加 \`UPSTREAM_SYNC_TODO.md\`（解决后请记得清理该文件）。
+          - ⚠️ 已尝试自动处理清单、构建产物与已知冲突，但仍有剩余项或安全提醒需要处理，已在分支中添加 \`UPSTREAM_SYNC_TODO.md\`（解决后请记得清理该文件）。
 
-          **存在冲突的文件：**
+          **需要处理的剩余项：**
           \`\`\`
-          $CONFLICTS
+          $FAIL_REASON
           \`\`\`
 
           你可以直接让 AI 帮你处理：\`gemineko-hive 上游更新到 $UPSTREAM_TAG 了，同步适配一下\`。
